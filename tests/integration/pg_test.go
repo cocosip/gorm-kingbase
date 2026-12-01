@@ -9,6 +9,7 @@ package integration
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"testing"
@@ -25,17 +26,29 @@ const testTable = "kb_it_users"
 
 // kbUser is the model shared by the pg-mode cases.
 type kbUser struct {
-	ID        uint64 `gorm:"primaryKey"`
-	Name      string
-	Age       int
-	Score     float64
-	Active    bool
-	Blob      []byte
+	ID     uint64 `gorm:"primaryKey"`
+	Name   string
+	Age    int
+	Score  float64
+	Active bool
+	Blob   []byte
+	// Count is a plain uint64: a non-identity column keeps the full unsigned
+	// range through an exact 20-digit numeric.
+	Count     uint64
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
 
 func (kbUser) TableName() string { return testTable }
+
+// kbUserExtra is the same table with one more column, used to prove that
+// incremental DDL adds a missing column without touching existing rows.
+type kbUserExtra struct {
+	kbUser
+	Nickname string
+}
+
+func (kbUserExtra) TableName() string { return testTable }
 
 // open connects using the DSN for one mode and skips when it is unset.
 func open(t *testing.T, env string) *gorm.DB {
@@ -52,6 +65,10 @@ func open(t *testing.T, env string) *gorm.DB {
 	})
 	if err != nil {
 		t.Fatalf("gorm.Open: %v", err)
+	}
+
+	if d, ok := db.Dialector.(*kingbase.Dialector); ok {
+		t.Logf("target: mode=%s verified=%v server_version=%q", d.Mode(), d.ModeVerified(), d.ServerVersion())
 	}
 
 	sqlDB, err := db.DB()
@@ -156,7 +173,7 @@ func TestPgGeneratedKeys(t *testing.T) {
 			t.Fatalf("row %d has no generated key after a batch insert", i)
 		}
 	}
-	if !(users[0].ID < users[1].ID && users[1].ID < users[2].ID) {
+	if users[0].ID >= users[1].ID || users[1].ID >= users[2].ID {
 		t.Fatalf("generated keys %d,%d,%d are not increasing in input order",
 			users[0].ID, users[1].ID, users[2].ID)
 	}
@@ -293,12 +310,15 @@ func TestPgTypes(t *testing.T) {
 
 	now := time.Now().Truncate(time.Microsecond)
 	user := &kbUser{
-		ID:        ^uint64(0) - 1, // upper half of the unsigned 64-bit range
-		Name:      "上限 with unicode",
-		Age:       -42,
-		Score:     -1.25,
-		Active:    false,
-		Blob:      []byte("binary\x00payload"),
+		ID:     math.MaxInt64 - 1, // the largest identity value a bigint column holds
+		Name:   "上限 with unicode",
+		Age:    -42,
+		Score:  -1.25,
+		Active: false,
+		// Not valid UTF-8: the driver must encode bytea parameters as bytes, not
+		// as text (fixed in go-kingbase v0.1.1).
+		Blob:      []byte{0x00, 0xff, 0xfe, 'b', 0x00},
+		Count:     math.MaxUint64, // upper edge of the exact 20-digit numeric
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -318,6 +338,9 @@ func TestPgTypes(t *testing.T) {
 	}
 	if string(loaded.Blob) != string(user.Blob) {
 		t.Fatalf("Blob = %q, want %q", loaded.Blob, user.Blob)
+	}
+	if loaded.Count != math.MaxUint64 {
+		t.Fatalf("Count = %d, want %d through the exact decimal path", loaded.Count, uint64(math.MaxUint64))
 	}
 	if !loaded.CreatedAt.Equal(now) {
 		t.Fatalf("CreatedAt = %s, want %s", loaded.CreatedAt, now)
@@ -343,10 +366,14 @@ func TestPgAutoMigrateIncremental(t *testing.T) {
 		t.Fatal("HasColumn(Name) = false after AutoMigrate")
 	}
 
-	if err := db.Migrator().AddColumn(&kbUser{}, "Score"); err != nil {
-		// The column already exists, so this is only meaningful when it errors
-		// with "already exists"; both outcomes prove the DDL path runs.
-		t.Logf("AddColumn on an existing column: %v", err)
+	if db.Migrator().HasColumn(&kbUserExtra{}, "Nickname") {
+		t.Fatal("Nickname exists before the incremental migration")
+	}
+	if err := db.AutoMigrate(&kbUserExtra{}); err != nil {
+		t.Fatalf("incremental AutoMigrate: %v", err)
+	}
+	if !db.Migrator().HasColumn(&kbUserExtra{}, "Nickname") {
+		t.Fatal("AutoMigrate did not add the missing column")
 	}
 
 	var count int64

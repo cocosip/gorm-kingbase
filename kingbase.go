@@ -141,7 +141,7 @@ func (d *Dialector) Initialize(db *gorm.DB) error {
 
 	if !d.Config.nowFuncSet {
 		precision := profile.nowPrecision
-		db.Config.NowFunc = func() time.Time {
+		db.NowFunc = func() time.Time {
 			return time.Now().Local().Truncate(precision)
 		}
 	}

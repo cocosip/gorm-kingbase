@@ -18,11 +18,11 @@ evidence, so a mode is never guessed. One `*gorm.DB` carries exactly one mode.
 
 ## Status
 
-Pre-release. The `pg` compatibility mode is implemented and covered by offline tests (quoting,
-placeholders, type mapping, `RETURNING`-based key population, migration SQL, error translation). The
-integration suite is written but has **not** run against a live KingbaseES deployment yet, so no mode is
-claimed as verified. Do not use this module in production until M1 is marked complete in
-[docs/development.md](docs/development.md).
+Pre-release. The `pg` compatibility mode is **verified against a live KingbaseES deployment**
+(V009R001C010, `server_version` 12.1, go-kingbase v0.1.1): CRUD, generated keys, upsert, pagination,
+locking, savepoints, migrations and type round-trips all pass the integration suite. The `oracle`,
+`mysql` and `sqlserver` modes are not implemented yet and fail closed with an explicit error, so a
+`*gorm.DB` opened against one of those modes never runs unverified SQL.
 
 ## Quick start
 
