@@ -18,9 +18,11 @@ evidence, so a mode is never guessed. One `*gorm.DB` carries exactly one mode.
 
 ## Status
 
-Pre-release. The design and the task-by-task progress live in the documents below; the repository
-skeleton (M0) is in place and the next task is G10, the start of M1 (`pg` mode). Do not use this module
-in production until M1 is marked complete.
+Pre-release. The `pg` compatibility mode is implemented and covered by offline tests (quoting,
+placeholders, type mapping, `RETURNING`-based key population, migration SQL, error translation). The
+integration suite is written but has **not** run against a live KingbaseES deployment yet, so no mode is
+claimed as verified. Do not use this module in production until M1 is marked complete in
+[docs/development.md](docs/development.md).
 
 ## Quick start
 

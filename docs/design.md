@@ -118,15 +118,15 @@ One package serves all four modes; the mode is a value, not a package boundary.
 
 ```
 gorm-kingbase/
-├── kingbase.go          # Config, Open(dsn), New(cfg), Dialector, Initialize, mode resolution
-├── dialect.go           # modeProfile table, QuoteTo, BindVarTo, DefaultValueOf, Explain, SavePoint
+├── kingbase.go          # Config, Open(dsn), New(cfg), Dialector, Apply, Initialize, mode resolution
+├── dialect.go           # modeProfile + pgProfile, QuoteTo, BindVarTo, DefaultValueOf, Explain, SavePoint
 ├── datatype.go          # DataTypeOf per mode, string sizing, identity DDL
-├── clause.go            # ClauseBuilders: ON CONFLICT, LIMIT/OFFSET, FOR, mode fallbacks
-├── migrator.go          # Migrator: information_schema/pg_catalog readers, per-mode fragments
+├── migrator.go          # Migrator: generic reuse plus PostgreSQL-specific index/catalog helpers
 ├── error_translator.go  # *kingbase.Error SQLSTATE → gorm.ErrDuplicatedKey / ErrForeignKeyViolated
-├── version.go           # server version/release recording, conservative capability gates
-├── options.go           # pinned-connection bridge for COPY, cursors, listeners, sql.Out
+├── version.go           # raw server version/release recording
+├── options.go           # pinned-connection bridge for COPY, cursors, listeners, sql.Out (M3)
 ├── doc.go               # package documentation
+├── *_test.go            # offline unit and SQL-snapshot tests
 ├── docs/
 │   ├── design.md        # this document
 │   ├── development.md   # task list, progress, acceptance status
@@ -210,7 +210,8 @@ Initialize(db)
  ├─ 5. Register callbacks: CreateClauses = [INSERT, VALUES, ON_CONFLICT, RETURNING]
  │      (RETURNING omitted when WithoutReturning; then Create falls back to the driver's opt-in
  │      LastInsertId path and its documented limits, §6.5)
- ├─ 6. Register ClauseBuilders without replacing caller-registered builders of the same name
+ ├─ 6. Register mode-specific ClauseBuilders when the profile has any, without replacing
+ │      caller-registered builders of the same name (pg needs none: GORM's defaults are correct)
  ├─ 7. Attach the pool to db.ConnPool only after every fallible step succeeded
  └─ 8. Expose db.DB() through the real *sql.DB; implement SavePointerDialectorInterface
 ```
@@ -397,18 +398,27 @@ Any row that live acceptance rejects is corrected in the profile **and** the mat
 
 ## 8. Migrator
 
-The Migrator embeds `migrator.Migrator` and overrides the catalog readers of `gorm.Migrator`:
+The Migrator embeds `migrator.Migrator` and reuses it wherever the generic code is already
+PostgreSQL-compatible — which is most of it:
 
-| Override | Query strategy |
+| Kept from the generic migrator | Why it already fits |
 | --- | --- |
-| `CurrentDatabase` | current database/schema names (`current_database()`, `current_schema()`) |
+| `HasTable`, `HasColumn`, `HasConstraint` | `information_schema.tables`/`columns`/`table_constraints` queries |
 | `GetTables` | `information_schema.tables` filtered by the current schema |
-| `TableType` | base table vs view from the same catalog |
-| `ColumnTypes` | `information_schema.columns` (type, length, precision, scale, nullable, default) plus `pg_catalog` for identity and default details where available |
-| `GetIndexes` | `pg_catalog` index views (`pg_indexes`/`pg_index`); `information_schema.statistics` fallback |
-| `GetTypeAliases` | the mode's type aliases that `ColumnTypes` can report |
-| `HasTable`, `HasColumn`, `HasIndex`, `HasConstraint` | derived from the readers above, never from error text |
-| `AutoMigrate`, `CreateTable`, `AddColumn`, `AlterColumn`, `RenameColumn`, `MigrateColumn`, `MigrateColumnUnique` | generic GORM flow, driven by this dialect's `DataTypeOf`/`FullDataTypeOf` and by `ColumnTypes` metadata |
+| `ColumnTypes` | `SELECT * … LIMIT 1` plus driver column metadata (the driver reports real type names, lengths and nullability) |
+| `CreateTable`, `AddColumn`, `AlterColumn`, `RenameColumn`, `DropColumn` | `ALTER TABLE` forms are standard SQL |
+| `CreateConstraint`, `DropConstraint` | `ALTER TABLE … ADD/DROP CONSTRAINT` |
+| `CreateIndex` | `CREATE [UNIQUE] INDEX … ON …` |
+| `MigrateColumn`, `MigrateColumnUnique`, `AutoMigrate` | diffing driven by `ColumnTypes` and this dialect's `DataTypeOf` |
+
+| Overridden | Why the generic code does not fit |
+| --- | --- |
+| `CurrentDatabase` | the generic implementation runs MySQL's `SELECT DATABASE()`; the catalog filters need the current **schema** |
+| `HasIndex` | generic uses MySQL's `information_schema.statistics`, which does not exist on PostgreSQL wire |
+| `DropIndex` | generic emits MySQL's `DROP INDEX name ON table` form |
+| `RenameIndex` | generic emits MySQL's `ALTER TABLE … RENAME INDEX` |
+| `GetIndexes` | generic reports "not supported"; index columns come from `pg_index`/`pg_attribute` |
+| `TableType` | generic reports "not supported" |
 
 Feature flags (`Config.DontSupportRenameIndex`, `DontSupportRenameColumn`, `DontSupportNullAsDefaultValue`,
 …) are set per mode only where verified; the default is "supported", and a mode that rejects a DDL form
@@ -443,8 +453,10 @@ Rules:
 
 ## 10. Version and capability gating
 
-`version.go` records the raw `ServerVersion`, `ServerVersionNum` and `Release` strings from
-`ConnectionMetadata` and parses a best-effort numeric form (`V009R001C010`, `9.1.0`, …). It exposes:
+`version.go` records the raw startup version and the `SELECT version()` release string captured by the
+driver. No parser is committed yet: nothing gates on a version, and a parser written before its first
+consumer is unverified code. The first gate that needs one adds it together with its live acceptance
+record. It exposes:
 
 ```go
 func (d *Dialector) ServerVersion() string
@@ -483,10 +495,11 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 ## 12. Test strategy
 
 1. **Offline unit tests** (no server): input exclusivity and mode precedence, `QuoteTo` cases,
-   `DataTypeOf` per mode, `BindVarTo`, `Explain`, `DefaultValueOf`, error translation, version parsing,
-   and DryRun SQL snapshots per mode.
-   `Initialize`'s metadata read is isolated behind an unexported injectable function so mode/version
-   resolution can be tested without a database; no public seam is added for tests.
+   `DataTypeOf` per mode, `BindVarTo`, `Explain`, `DefaultValueOf`, error translation, version recording,
+   and DryRun SQL snapshots per mode. The offline path is a real configuration, not a test hook: an
+   external `Conn` with a concrete `Mode` and `SkipInitializeWithVersion` reaches `Initialize` without a
+   server, and a recording pool captures the SQL that DDL and DML would send. No unexported test seam
+   exists.
 2. **Failure-path tests through `gorm.Open`**: prove that a failed `Initialize` leaves a caller-supplied
    pool and an open transaction usable (GORM closes `db.DB()` on failure).
 3. **Integration tests**, build tag `integration`, one DSN per mode from the environment:

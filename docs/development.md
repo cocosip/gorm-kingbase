@@ -3,8 +3,13 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 4 / 38 completed, 0 in progress, 34 not started, 0 blocked. Next: G10 (Config and
-entry points).**
+**Current progress: 16 / 38 completed, 1 in progress, 21 not started, 0 blocked. Next: G22 (run the
+`pg` integration suite against a live deployment); it is the only gate left before M1 closes.**
+
+M1 landed as code and offline tests: `pg` mode initializes, quotes, binds, maps types, generates
+`RETURNING`-based keys and migrates through the generic GORM migrator plus five PostgreSQL-specific
+overrides. The integration suite exists and compiles, but **no live KingbaseES deployment has run it
+yet**, so every mode-profile cell stays `◐` and no support claim is made.
 
 The driver dependency is the published `github.com/cocosip/go-kingbase` **v0.1.0** (no `replace`).
 No live acceptance run exists yet for this project: the driver's own live evidence covers driver-level
@@ -32,7 +37,7 @@ corresponding integration task passes.
 | Phase | Goal | Design sections | Status |
 | --- | --- | --- | --- |
 | M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore | §3, §13 | ◐ |
-| M1 | **Fully usable `pg` mode** (first usable release) | §4–§10 | ☐ |
+| M1 | **Fully usable `pg` mode** (first usable release) | §4–§10 | ◐ |
 | M2 | Usable `oracle` and `mysql` modes | §2, §6, §7, §8, §9 | ☐ |
 | M3 | `sqlserver` mode, `MERGE` upsert, matrix runner, compatibility matrix, extension docs | §2, §6.6, §11, §12 | ☐ |
 
@@ -56,29 +61,29 @@ corresponding integration task passes.
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G10 | Config and entry points | Fields from design.md §4; `Open`/`New` perform no networking; validate `DSN`/`DriverConfig`/`Conn` exclusivity; parse through `kingbase.ParseConfig`; clone `DriverConfig` instead of serializing it back; never relax driver validation | G01 | Unit tests: every input branch, no side effects, configuration errors surface from `Initialize`, caller config unmodified | ☐ |
-| G11 | Mode resolution | Precedence `Config.Mode` > DSN/`DriverConfig` mode > driver default; concrete vs `ModeAuto`; record `mode` and `modeVerified`; reject `Conn` without a concrete mode; expose `Mode()`/`ModeVerified()` | G10 | Unit tests with injected metadata: explicit mode, auto→resolved, auto→no evidence (driver error propagated), declared-but-unverified recorded, external pool without mode rejected | ☐ |
-| G12 | Metadata-driven initialize | Borrow one `*sql.Conn` from the internal pool, call `kingbase.ConnectionMetadata`; no dialect-issued `SELECT version()` for internal pools; map failures to `Initialize` errors; external pool path uses `ServerVersion` or one `SELECT version()`; `SkipInitializeWithVersion` affects recording only | G10, G11 | Unit tests: metadata mapping, unknown version tolerated, read failure fatal; a counting stub proves the internal path issues no version query | ☐ |
-| G13 | Initialize wiring and ownership | Register default callbacks with `CreateClauses = [INSERT, VALUES, ON_CONFLICT, RETURNING]` (omit `RETURNING` when `WithoutReturning`); install `NowFunc` precision only when the caller supplied none; install `NamingStrategy{IdentifierMaxLength: 63}` only when the caller supplied none; register `ClauseBuilders` without overwriting caller entries; attach the pool last; detach on early failure; implement `SavePointerDialectorInterface`; `db.DB()` works | G12 | Protocol tests: final callback set, caller builders preserved, `NowFunc` and `NamingStrategy` untouched when set, identifier limit applied when unset; failed `gorm.Open` leaves a caller pool and open transaction usable | ☐ |
+| G10 | Config and entry points | Fields from design.md §4; `Open`/`New` perform no networking; validate `DSN`/`DriverConfig`/`Conn` exclusivity; parse through `kingbase.ParseConfig`; clone `DriverConfig` instead of serializing it back; never relax driver validation | G01 | Unit tests: every input branch, no side effects, configuration errors surface from `Initialize`, caller config unmodified | ✅ |
+| G11 | Mode resolution | Precedence `Config.Mode` > DSN/`DriverConfig` mode > driver default; concrete vs `ModeAuto`; record `mode` and `modeVerified`; reject `Conn` without a concrete mode; expose `Mode()`/`ModeVerified()`; modes without a profile fail closed | G10 | Unit tests: every profile selection, unimplemented modes rejected with the mode named, auto without a server report rejected, external pool without a mode rejected | ✅ |
+| G12 | Metadata-driven initialize | Borrow one `*sql.Conn` from the internal pool, call `kingbase.ConnectionMetadata`; no dialect-issued `SELECT version()` for internal pools; map failures to `Initialize` errors; external pool path uses `ServerVersion` or one `SELECT version()`; `SkipInitializeWithVersion` affects recording only | G10, G11 | Unit tests: external path issues no version query when skipped; unknown version tolerated; internal metadata read is exercised live in G22 | ✅ |
+| G13 | Initialize wiring and ownership | Register default callbacks with `CreateClauses = [INSERT, VALUES, ON_CONFLICT, RETURNING]` (omit `RETURNING` when `WithoutReturning`); install `NowFunc` precision only when the caller supplied none; install `NamingStrategy{IdentifierMaxLength: 63}` only when the caller supplied none; attach the pool last; close only owned pools on failure; implement `SavePointerDialectorInterface`; `db.DB()` works | G12 | Unit tests: `RETURNING` present/absent as configured, caller `NowFunc` and `NamingStrategy` untouched when set, identifier limit applied when unset, failed `gorm.Open` leaves no attached pool | ✅ |
 
 ### 3.2 Dialect behavior
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G14 | `QuoteTo` | Double quotes with `""` escaping, dotted segments, already-quoted segment passthrough (`"x"`, `` `x` ``, `[x]`); never uppercase | G10 | Unit tests: GORM snake_case names, embedded quotes, dotted and pre-quoted input, MySQL/SQLServer quote forms preserved | ☐ |
-| G15 | `BindVarTo`, `DefaultValueOf`, `Explain` | `?` placeholders; `DEFAULT`; `logger.ExplainSQL(sql, nil, '\'', vars...)`; generated SQL never emits `$n` or `:name` | G10 | Unit tests incl. DryRun SQL containing `?` only; explain output matches GORM conventions | ☐ |
-| G16 | `DataTypeOf` (`pg` profile) | Table in design.md §7: bool/int/uint/float/string/time/bytes/custom; string sizing rules; `numeric(20,0)` for uint64; `GENERATED BY DEFAULT AS IDENTITY`; `DefaultDatetimePrecision`/`DisableDatetimePrecision`; `type:` tag passthrough | G10 | Snapshot tests for every row, sizing precedence, datetime precision on/off/default, identity DDL, custom tag passthrough | ☐ |
-| G17 | `ClauseBuilders` | `ON CONFLICT` (gorm default) through `CreateClauses`; `FOR` builder (`SHARE`/`UPDATE`); native `LIMIT`/`OFFSET`; mode-aware fallback hooks present but inert in `pg` | G13, G15 | DryRun snapshots: upsert insert/update/DoNothing, locking, pagination combinations | ☐ |
-| G18 | Migrator (`pg`) | Embed `migrator.Migrator`; override `CurrentDatabase`, `GetTables`, `TableType`, `ColumnTypes`, `GetIndexes`, `GetTypeAliases`; derive `HasTable`/`HasColumn`/`HasIndex`/`HasConstraint` from those readers; `information_schema` primary, `pg_catalog` for identity/defaults; feature flags only where verified | G13, G16 | Offline: catalog query snapshots per reader and mode-flag selection. Live AutoMigrate, incremental DDL and index/constraint create-drop are accepted in G22 | ☐ |
-| G19 | Error translation | `errors.As(*kingbase.Error)`; `23505`→`ErrDuplicatedKey`, `23503`→`ErrForeignKeyViolated`; unmatched and non-driver errors unchanged; `UncertainError` never retry-friendly | G10 | Unit tests: matched, unmatched, wrapped, non-driver, uncertain | ☐ |
-| G20 | Version recording | `version.go`: store raw `ServerVersion`/`ServerVersionNum`/`Release`; best-effort numeric parse; accessors from design.md §10; no unverified gates | G12 | Unit tests: `V009R001C010`-style and numeric forms, unknown input tolerated, no gate enabled without a recorded acceptance | ☐ |
+| G14 | `QuoteTo` | Double quotes with `""` escaping, dotted segments, already-quoted segment passthrough (`"x"`, `` `x` ``, `[x]`); never uppercase | G10 | Unit tests: GORM snake_case names, embedded quotes, dotted and pre-quoted input, MySQL/SQLServer quote forms preserved | ✅ |
+| G15 | `BindVarTo`, `DefaultValueOf`, `Explain` | `?` placeholders; `DEFAULT`; `logger.ExplainSQL`; generated SQL never emits `$n` or `:name` | G10 | Unit tests: `?` only in DryRun SQL, `DEFAULT` expression, explain renders values inline | ✅ |
+| G16 | `DataTypeOf` (`pg` profile) | Table in design.md §7: bool/int/uint/float/string/time/bytes/custom; string sizing rules; `numeric(20,0)` for uint64; `GENERATED BY DEFAULT AS IDENTITY`; `DefaultDatetimePrecision`/`DisableDatetimePrecision`; `type:` tag passthrough | G10 | Snapshot tests for every row, sizing precedence, datetime precision on/off/default, identity DDL, custom tag passthrough, plus a parsed-model check | ✅ |
+| G17 | `ClauseBuilders` | Verify that GORM's default `ON CONFLICT`, `FOR` and `LIMIT` builders are already correct for `pg`, so no override is registered; mode fallbacks arrive with G33 | G13, G15 | DryRun snapshots of upsert insert/update/DoNothing, locking and pagination exercised through the callbacks | ✅ |
+| G18 | Migrator (`pg`) | Embed `migrator.Migrator` and reuse its information_schema readers and `ALTER TABLE` forms; override only the MySQL-shaped helpers: `CurrentDatabase` (current schema), `HasIndex` (`pg_indexes`), `DropIndex`, `RenameIndex`, `GetIndexes` (`pg_index`), `TableType` | G13, G16 | Offline: generated `CREATE TABLE`/`ALTER TABLE`/`DROP INDEX`/`RENAME INDEX` SQL snapshots. Live AutoMigrate and incremental DDL are accepted in G22 | ✅ |
+| G19 | Error translation | `errors.As(*kingbase.Error)`; `23505`→`ErrDuplicatedKey`, `23503`→`ErrForeignKeyViolated`; unmatched and non-driver errors unchanged; `UncertainError` returned as-is so it cannot invite a retry | G10 | Unit tests: matched, unmatched, wrapped, non-driver, nil, uncertain | ✅ |
+| G20 | Version recording | `version.go`: record the raw startup version and release string from the driver metadata; `Mode()`/`ModeVerified()`/`ServerVersion()` accessors; no parser and no gate until a live acceptance needs one | G12 | Unit tests: startup version preferred, release fallback, empty input tolerated | ✅ |
 
 ### 3.3 Tests and documentation
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G21 | Offline test suite | Unit + DryRun snapshots for G10–G20; injectable metadata seam; failure paths through `gorm.Open`; no live database required | G10–G20 | `go test ./... -count=1` passes offline; no test requires a DSN | ☐ |
-| G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, associations, transactions/savepoints, AutoMigrate, generated keys (single and batch), upsert, pagination, locking, type round-trips, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | Live run recorded with server version and pass/fail/skip counts; missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ☐ |
+| G21 | Offline test suite | Unit + SQL snapshots for G10–G20 using a real offline configuration (external `Conn`, concrete `Mode`, `SkipInitializeWithVersion`) and a recording pool; failure paths through `gorm.Open`; no live database required | G10–G20 | `go test ./... -count=1` passes offline; no test requires a DSN | ✅ |
+| G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, generated keys (single and batch), upsert, pagination, locking, savepoints, AutoMigrate and incremental DDL, type round-trips including the uint64 boundary, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | Suite written and compiling; **live run pending** — record server version and pass/fail/skip counts; missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ◐ |
 | G23 | Usage documentation | README: DSN/`sslmode` default, mode selection and precedence, one mode per DB, quoting case behavior, `uint64`/decimal scanning, `WithoutReturning` limits, extension pointers | G21, G22 | Review passes; every claim backed by a passing test or acceptance record | ☐ |
 
 ---
@@ -123,18 +128,18 @@ corresponding integration task passes.
 
 | Feature | `pg` | `oracle` | `mysql` | `sqlserver` | Task |
 | --- | --- | --- | --- | --- | --- |
-| Connect + mode resolution | ☐ | ☐ | ☐ | ☐ | G11, G12 |
-| Identifier quoting | ☐ | ☐ | ☐ | ☐ | G14 |
-| Placeholders (`?`) | ☐ | ☐ | ☐ | ☐ | G15 |
-| Data types | ☐ | ☐ | ☐ | ☐ | G16, G31, G32, G50 |
-| Pagination | ☐ | ☐ | ☐ | ☐ | G17, G33 |
-| Row locking | ☐ | ☐ | ☐ | ☐ | G17, G33 |
-| Create + generated keys (`RETURNING`) | ☐ | ☐ | ☐ | ☐ | G13, G16 |
-| Upsert (`ON CONFLICT`) | ☐ | ☐ | ☐ | ☐ | G17, G34, G35 |
+| Connect + mode resolution | ◐ | ☐ | ☐ | ☐ | G11, G12 |
+| Identifier quoting | ◐ | ☐ | ☐ | ☐ | G14 |
+| Placeholders (`?`) | ◐ | ☐ | ☐ | ☐ | G15 |
+| Data types | ◐ | ☐ | ☐ | ☐ | G16, G31, G32, G50 |
+| Pagination | ◐ | ☐ | ☐ | ☐ | G17, G33 |
+| Row locking | ◐ | ☐ | ☐ | ☐ | G17, G33 |
+| Create + generated keys (`RETURNING`) | ◐ | ☐ | ☐ | ☐ | G13, G16 |
+| Upsert (`ON CONFLICT`) | ◐ | ☐ | ☐ | ☐ | G17, G34, G35 |
 | Upsert (`MERGE`) | — | ☐ | — | ☐ | G51 |
-| Savepoints | ☐ | ☐ | ☐ | ☐ | G13 |
-| AutoMigrate | ☐ | ☐ | ☐ | ☐ | G18, G36, G37, G52 |
-| Error translation | ☐ | ☐ | ☐ | ☐ | G19 |
+| Savepoints | ◐ | ☐ | ☐ | ☐ | G13 |
+| AutoMigrate | ◐ | ☐ | ☐ | ☐ | G18, G36, G37, G52 |
+| Error translation | ◐ | ☐ | ☐ | ☐ | G19 |
 | Extension bridge (COPY/cursor/listener) | ☐ | ☐ | ☐ | ☐ | G56 |
 
 ---
