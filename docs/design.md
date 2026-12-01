@@ -1,0 +1,562 @@
+# gorm-kingbase design
+
+This document defines the GORM dialector built on [go-kingbase](https://github.com/cocosip/go-kingbase)
+(the `database/sql` driver), targeting KingbaseES **PG-wire V9** deployments in **all four compatibility
+modes**: `pg`, `oracle`, `mysql` and `sqlserver`. See [development.md](development.md) for implementation
+and acceptance status.
+
+- Module path: `github.com/cocosip/gorm-kingbase`; package name: `kingbase`
+- Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); v1.25+ is a compatibility target,
+  and support claims require a completed version matrix
+- Driver baseline: `github.com/cocosip/go-kingbase` **v0.1.0**
+- Go version: 1.26.0, as required by the underlying driver
+
+---
+
+## 1. Background and constraints
+
+### 1.1 What the driver provides (verified against go-kingbase v0.1.0)
+
+| Capability | Details | Implications for GORM |
+| --- | --- | --- |
+| Registration | Package `kingbase`, driver name `kingbase`, standard library only, no CGO | The dialect imports the package directly and does not need a blank import |
+| Entry points | `kingbase.ParseConfig(dsn) (*Config, error)` and `kingbase.NewConnector(cfg) (*Connector, error)` → `sql.OpenDB`; both DSN shapes (`key=value`, URL) are accepted and unknown parameters are errors | `Initialize` must use `sql.OpenDB(connector)` and must not invent a DSN format; the driver parser owns validation and defaults |
+| Compatibility modes | `ModeAuto`, `ModePG`, `ModeOracle`, `ModeMySQL`, `ModeSQLServer` (`Config.CompatibilityMode`, DSN `compatibility_mode` plus aliases) | One GORM `*gorm.DB` instance carries exactly one mode |
+| Mode authority | A declared mode is validated against the server's `database_mode`; a conflict fails the connection. `auto` requires server evidence and fails when none exists. The connector pins the resolved mode after the first connection | The dialect must never guess a mode, and must not treat "declared but unverified" as verified |
+| Mode diagnostics | `kingbase.ConnectionMetadata(*sql.Conn) (ServerMetadata, error)` returns `ConfiguredMode`, `Mode`, `ModeSource`, `ModeVerified`, `Profile`, `ServerVersion`, `ServerVersionNum`, `Release`, `CatalogStatus` | Mode and version are read from connection diagnostics instead of probe SQL (§5) |
+| Placeholders | `?` is rewritten to `$n` for **every** mode; mixing `?` with `$n` is an error; native `:n` / `@var` pass through untouched in their own modes | `BindVarTo` emits `?` and generated SQL must never emit `$n` or bare `:name` |
+| Identifier quoting | `"` is a quote character in all four modes; backticks are additionally scanned in MySQL mode and brackets in SQLServer mode | One double-quote implementation serves all modes |
+| Errors | `*kingbase.Error` with SQLSTATE in `Code` plus `Message`, `Detail`, `Hint`, `ConstraintName`, …; `*kingbase.UncertainError` marks "may have executed" | `Translate` maps by SQLSTATE and must not retry uncertain failures (§9) |
+| Generated IDs | `LastInsertId` is an opt-in, single-row, single generated integral column capture (`get_last_insert_id`); otherwise it returns a typed unavailable/overflow error, never `0` | Create must use `RETURNING`, not `LastInsertId` (§6.5) |
+| Type catalog | Read from the server at connect; no built-in OID table; mode-specific type families exist (`tinyint` … `nvarchar`, `datetime`, `money`, `uint4`, `uint8`); unknown types stay `string`/`[]byte` | `DataTypeOf` must only emit type names the target mode accepts, and explicit `type:` tags always pass through (§7) |
+| Values | Standard scalars map to `int64`, `float64`, `bool`, `string`, `[]byte`, `time.Time`; `numeric`/`money` stay exact decimal **text**; arrays use `kingbase.Array[T]`; date/timestamp use `time.Time` for years 1..9999 | Model scanning works for ordinary GORM fields; decimal fields scanned into `float64`/`string` are supported by `database/sql` conversion, but exact decimals should use `string` or a caller scanner |
+| Extensions | `CopyIn`/`CopyInBinary`/`CopyOut`, `NewCursor(tx, name)`, `NewListener`, `sql.Out` routine arguments (PG/Oracle/MySQL), `QuoteIdentifier`, `VarChar` wrappers, `ConnectionMetadata` | Exposed through `options.go` helpers instead of being hidden behind the `Dialector` interface (§11) |
+| Transport security | `sslmode` defaults to `require`; there is never a TLS→plaintext downgrade | Documentation and examples must pass `sslmode` explicitly |
+
+### 1.2 What the dialect must add
+
+1. GORM entry points (`Open`, `New`, `Config`) and a mode-aware `Initialize`.
+2. Per-mode SQL generation: identifier quoting, data types, pagination, locking, upsert, DDL.
+3. A Migrator over Kingbase catalogs, per mode.
+4. Error translation from SQLSTATE to GORM sentinel errors.
+5. Mode/version recording and conservative capability gating.
+6. A documented bridge for driver extensions that GORM cannot express.
+
+### 1.3 Non-goals
+
+- **Native MySQL transport.** `wire_protocol=mysql` is a conditional, unimplemented driver backend. This
+  dialect's `mysql` mode is KingbaseES' MySQL *compatibility mode* over PG wire — a KingbaseES server,
+  not a MySQL server.
+- **KingbaseES V8 / V8R6** deployments. The driver scopes live acceptance to V9 PG-wire; V8 support is
+  not claimed here.
+- **TLS live acceptance.** The driver's TLS trust policy is implemented and covered offline; this project
+  inherits that boundary and does not re-verify TLS.
+- ORM behaviour outside the GORM dialector contract (no query builder, no migration framework, no
+  connection pool manager).
+
+---
+
+## 2. Compatibility modes
+
+KingbaseES runs one compatibility mode per **database** (reported as `database_mode`). The dialect treats
+the mode as a first-class input because it changes SQL generation, and never as a runtime guess.
+
+### 2.1 Resolution rules
+
+```
+Config.Mode (nonzero, concrete)  >  DSN/DriverConfig compatibility_mode  >  driver default (auto)
+```
+
+- `ModeAuto` means "let the driver discover it"; it is never a semantic default. `auto` fails at connect
+  when the server reports no evidence, so the dialect can never fall back to PG semantics silently.
+- `kdriver.ModeAuto` is the enum's zero value, so "not set" and "auto" are the same input. The dialect
+  does not give zero a second meaning; ask for a concrete mode to pin one.
+- A declared concrete mode is validated by the driver against the server; a conflict fails the connection
+  before any GORM statement runs.
+- `ServerMetadata.Mode` is authoritative for SQL generation. `ModeVerified=false` (declared but no server
+  evidence) is accepted, recorded, and surfaced through `Dialector.ModeVerified()`; the dialect does not
+  refuse to work, because the driver already rejected every known conflict.
+- One `*gorm.DB` carries one mode. Mixing modes on one pool is unsupported: SQL generation is fixed at
+  `Initialize`, and the driver's connector pins the mode for every later physical connection.
+
+### 2.2 Mode profile
+
+All mode differences live in one `modeProfile` value selected once in `Initialize`:
+
+| Aspect | `pg` | `oracle` | `mysql` | `sqlserver` |
+| --- | --- | --- | --- | --- |
+| `Name()` | `kingbase` | `kingbase` | `kingbase` | `kingbase` |
+| Identifier quoting | `"` | `"` | `"` | `"` |
+| `BindVarTo` | `?` | `?` | `?` | `?` |
+| Pagination | `LIMIT n OFFSET m` | `LIMIT` first, `OFFSET m ROWS FETCH FIRST n ROWS ONLY` fallback | `LIMIT` first, `LIMIT m, n` fallback | `LIMIT` first, `OFFSET m ROWS FETCH NEXT n ROWS ONLY` fallback |
+| Upsert | gorm `ON CONFLICT` | `ON CONFLICT` first, `MERGE` fallback | `ON CONFLICT` first, `ON DUPLICATE KEY UPDATE` fallback | `ON CONFLICT` first, `MERGE` fallback |
+| `RETURNING` | yes | verify | verify | verify |
+| Row locking | `FOR UPDATE` / `FOR SHARE` | `FOR UPDATE` only (`FOR SHARE` → `FOR UPDATE`) | `FOR UPDATE` / `FOR SHARE` | `FOR UPDATE` only |
+| Auto-increment DDL | `GENERATED BY DEFAULT AS IDENTITY` | same | same (engine feature, mode-independent) | same |
+| Boolean column | `boolean` | `boolean` | `boolean` | `bit` |
+| Migrator catalog | `information_schema` (+ `pg_catalog`) | `information_schema` first | `information_schema` first | `information_schema` first |
+
+**`verify` cells are not claims.** The driver's live evidence covers *driver-level* behaviour (codecs,
+placeholders, error fields) in all four modes; it does **not** prove that a given SQL form is accepted by
+each mode's parser. Every non-PG cell is a development acceptance item: an integration test against a
+real database in that mode either confirms the first choice or forces the fallback. The result is
+recorded in `docs/compatibility.md` and in the development plan.
+
+### 2.3 Fail-closed principle
+
+When a profile's feature has no verified SQL form, the dialect returns an explicit error **before**
+executing DML rather than emitting SQL that might mean something else. Examples: an upsert whose
+`ON CONFLICT` form failed verification in `mysql` mode raises `ErrUnsupportedFeature` with the mode name
+until the verified builder ships. Silent degradation is forbidden: a wrong `MERGE` or a dropped conflict
+clause silently corrupts data.
+
+---
+
+## 3. Overall structure
+
+One package serves all four modes; the mode is a value, not a package boundary.
+
+```
+gorm-kingbase/
+├── kingbase.go          # Config, Open(dsn), New(cfg), Dialector, Initialize, mode resolution
+├── dialect.go           # modeProfile table, QuoteTo, BindVarTo, DefaultValueOf, Explain, SavePoint
+├── datatype.go          # DataTypeOf per mode, string sizing, identity DDL
+├── clause.go            # ClauseBuilders: ON CONFLICT, LIMIT/OFFSET, FOR, mode fallbacks
+├── migrator.go          # Migrator: information_schema/pg_catalog readers, per-mode fragments
+├── error_translator.go  # *kingbase.Error SQLSTATE → gorm.ErrDuplicatedKey / ErrForeignKeyViolated
+├── version.go           # server version/release recording, conservative capability gates
+├── options.go           # pinned-connection bridge for COPY, cursors, listeners, sql.Out
+├── doc.go               # package documentation
+├── docs/
+│   ├── design.md        # this document
+│   ├── development.md   # task list, progress, acceptance status
+│   └── compatibility.md # feature × mode × version matrix (M3)
+├── cmd/gorm-kbtest/     # standalone behaviour matrix runner across modes (M3)
+└── tests/integration/   # build tag `integration`, DSNs from environment
+```
+
+**Tradeoff**: no `pgmode` / `oraclemode` / `mysqlmode` subpackages. Users configure the mode once;
+`Config`, error translation, the Migrator, and the test harness stay shared. Splitting by mode would
+duplicate `Initialize`, error translation, and every test, and would make cross-mode regression
+testing harder — the exact property this project must guarantee.
+
+---
+
+## 4. Config and entry points
+
+```go
+type Config struct {
+    DSN          string              // key=value or URL form accepted by kingbase.ParseConfig
+    DriverConfig *kdriver.Config     // structured alternative to DSN; cloned, never serialized back
+    Conn         gorm.ConnPool       // external pool; mutually exclusive with DSN/DriverConfig
+
+    Mode kdriver.CompatibilityMode   // nonzero overrides DSN/DriverConfig; ModeAuto means "discover"
+
+    DefaultStringSize        uint    // 0 → text (pg/oracle) or the mode's long-text type
+    DefaultDatetimePrecision *int    // nil → dialect default per mode
+    DisableDatetimePrecision bool
+    WithoutReturning         bool    // for pools/proxies that reject RETURNING; needs get_last_insert_id
+
+    SkipInitializeWithVersion bool    // skip version recording, never mode resolution
+    ServerVersion             string  // supplied version; skips the version query for external pools
+
+    // Internal state, fixed by Initialize.
+    mode        kdriver.CompatibilityMode
+    modeVerified bool
+    version     version
+}
+```
+
+This is a field sketch; `kdriver` aliases `github.com/cocosip/go-kingbase`. `Open/New` perform **no**
+networking: they record configuration and let `Initialize` return parsing/configuration errors, so
+`gorm.Open` reports failures in the normal way.
+
+```go
+gorm.Open(kingbase.Open("host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibility_mode=pg"), &gorm.Config{})
+gorm.Open(kingbase.New(kingbase.Config{DriverConfig: cfg, Mode: kdriver.ModeOracle}), &gorm.Config{})
+```
+
+Rules:
+
+1. **Exclusive inputs.** Exactly one of `DSN`, `DriverConfig`, `Conn`. Anything else is a configuration
+   error returned from `Initialize`.
+2. **Driver validation is not relaxed.** Unknown DSN parameters, unsupported `wire_protocol=mysql`,
+   invalid `sslmode`, and mode conflicts stay errors. Top-level overrides only override *values the driver
+   allows*.
+3. **Mode precedence** follows §2.1; `Config.Mode` may only be `ModeAuto` or a concrete mode.
+4. **External `Conn`** requires a concrete `Mode` (the dialect cannot ask an arbitrary pool for driver
+   metadata) and must not be modified, wrapped in another pool, or closed by the dialect.
+5. **Time zone.** `NowFunc` is truncated to the mode's timestamp precision (default: microseconds) only
+   when the caller did not supply one.
+6. **Identifier length.** When the caller supplies no `NamingStrategy`, `Apply` installs
+   `schema.NamingStrategy{IdentifierMaxLength: 63}`, matching the PG-wire 63-byte identifier limit
+   (`NAMEDATALEN` 64). GORM then truncates deterministically (prefix + 8-hex hash), so a name stays
+   stable across migrations and cannot collide after silent server-side truncation. A caller-supplied
+   naming strategy is never mutated; the limit is re-verified per mode in M2/M3.
+
+---
+
+## 5. Initialize flow
+
+```
+Initialize(db)
+ ├─ 1. Validate input exclusivity; ParseConfig or clone DriverConfig; apply Mode precedence
+ ├─ 2. Build the internal connector: sql.OpenDB(NewConnector(cfg)) — no probing, no extra pool
+ ├─ 3. Read connection metadata from ONE borrowed *sql.Conn via kingbase.ConnectionMetadata
+ │      → effective mode, ModeVerified, ServerVersion/Release (zero extra SQL, §5.1)
+ │      → external Conn: requires concrete Mode; version from ServerVersion or one SELECT version()
+ │        (that query is verified per mode in M2; SkipInitializeWithVersion avoids it)
+ ├─ 4. Select the modeProfile; install NowFunc precision when the caller supplied none
+ ├─ 5. Register callbacks: CreateClauses = [INSERT, VALUES, ON_CONFLICT, RETURNING]
+ │      (RETURNING omitted when WithoutReturning; then Create falls back to the driver's opt-in
+ │      LastInsertId path and its documented limits, §6.5)
+ ├─ 6. Register ClauseBuilders without replacing caller-registered builders of the same name
+ ├─ 7. Attach the pool to db.ConnPool only after every fallible step succeeded
+ └─ 8. Expose db.DB() through the real *sql.DB; implement SavePointerDialectorInterface
+```
+
+### 5.1 Metadata instead of probe SQL
+
+The driver already captures, per physical connection: the effective mode and its provenance, the raw
+startup `server_version`/`server_version_num`, and the bounded `SELECT version()` release string. The
+dialect therefore borrows one connection at `Initialize` and reads diagnostics — **it issues no
+`SELECT version()` of its own** for internal pools. This removes an entire class of "probe SQL differs
+per mode" problems (`SELECT version()` vs `SELECT version() FROM dual`) and keeps startup to one
+round trip that the pool would pay anyway.
+
+Consequences:
+
+- `SkipInitializeWithVersion` only suppresses version *recording*; mode resolution is not skippable,
+  because SQL generation depends on it.
+- `IdentityStatus == IdentityUnavailable` or an empty `Release` yields an unknown version, not an error.
+  Unknown versions disable unverified gates (§10) and never change SQL generation for verified features.
+- A metadata read failure is an `Initialize` error, not a silent PG fallback.
+
+### 5.2 Resource ownership on failure
+
+GORM v1.31.2 closes the pool obtained from `db.DB()` when `Dialector.Initialize` fails. Therefore:
+
+- Build the internal pool as a **local candidate** and attach it to `db.ConnPool` only after every
+  fallible step (metadata read, connector creation) succeeded.
+- If early attachment is unavoidable, clear `db.ConnPool` and `db.Statement.ConnPool` before returning
+  the error so GORM cannot close a pool the dialect does not own.
+- Never close an external `Conn`; the caller owns it.
+- Offline tests must prove that a failed `gorm.Open` leaves a caller-supplied pool and an open
+  transaction usable.
+
+---
+
+## 6. Dialect behavior
+
+### 6.1 Identifiers (`QuoteTo`)
+
+One implementation for all modes: wrap in `"`, double any embedded `"`, and pass through dotted segments
+individually. A segment that is already quoted (`"x"`, `` `x` ``, `[x]`) is preserved rather than
+double-quoted, because the driver's lexer accepts all three forms. Identifiers are **never** uppercased:
+GORM's `NamingStrategy` produces lowercase snake_case, and consistent quoting makes the name exact in
+every mode, including Oracle mode's uppercase folding for unquoted names. This deliberately differs from
+Oracle-client conventions and is documented in the README.
+
+### 6.2 Placeholders (`BindVarTo`)
+
+Always `?`. The driver rewrites `?` to `$n` per statement, so generated SQL must never contain `$n` and
+must never contain bare `:name` (PG mode would treat it as a named bind; compatibility modes would pass
+it to the server). Literal `?` inside strings, comments, or dollar-quoted bodies is safe: the driver's
+lexer skips quoted regions.
+
+### 6.3 `DefaultValueOf` and `Explain`
+
+- `DefaultValueOf` returns `clause.Expr{SQL: "DEFAULT"}`.
+- `Explain` uses `logger.ExplainSQL(sql, nil, '\'', vars...)`; both the driver and GORM expect `?`
+  placeholders in the rendered SQL.
+
+### 6.4 Pagination and locking
+
+- `LIMIT`/`OFFSET` use the native form for `pg`; other modes keep the native form unless live evidence
+  rejects it, in which case `clause.go` installs a builder emitting the mode's row-limiting syntax
+  (table in §2.2). The builder must handle `LIMIT` alone, `OFFSET` alone, and both.
+- `FOR` builder: `SHARE` → `UPDATE` in `oracle` and `sqlserver` modes, because those dialects have no
+  shared-lock read. The semantic change (exclusive instead of shared lock) is documented; callers who
+  need shared locks use PG mode.
+
+### 6.5 Create, RETURNING and generated keys
+
+GORM uses `RETURNING` when the dialect lists it in `CreateClauses`; otherwise it falls back to
+`LastInsertId`. The driver's `LastInsertId` is opt-in, single-row, and limited to one generated integral
+column — and returns a typed error (never `0`) everywhere else. Therefore:
+
+- Default: `CreateClauses = [INSERT, VALUES, ON_CONFLICT, RETURNING]`, exactly like the GORM PostgreSQL
+  driver. GORM adds `clause.Returning` for default-valued primary keys and scans the result into the
+  model; batch inserts keep input order.
+- `WithoutReturning: true` is an explicit escape hatch for pools/proxies that reject `RETURNING`. It
+  restores the driver's opt-in `LastInsertId` path and its documented limits; the dialect documents the
+  loss (no key population for batch inserts, typed errors for unsupported shapes) and never invents
+  `MAX(id)` fallbacks or write replays. Because that capture is opt-in, the same mode also requires
+  `get_last_insert_id=true` in the DSN; without it Create fails with the driver's typed unavailable
+  error, which the dialect propagates instead of papering over.
+- If a mode rejects `RETURNING` in live acceptance, that mode's profile disables it and the development
+  plan records the limitation — the dialect does not silently rewrite Create.
+
+### 6.6 Upsert
+
+`ON CONFLICT` is GORM's own clause builder (PG syntax), included through `CreateClauses`. The dialect
+adds a `ClauseBuilders["ON CONFLICT"]` only where a mode needs different syntax:
+
+- `mysql` mode: `ON DUPLICATE KEY UPDATE`, mapping `excluded.<col>` to `VALUES(<col>)`.
+- `oracle` / `sqlserver` modes: `MERGE` requires the Create callback to own statement construction
+  (GORM cannot merge a `VALUES`-built INSERT). That work is an M3 item; until it lands, an upsert in
+  those modes fails closed with `ErrUnsupportedFeature`.
+- `DoNothing` maps to `DO NOTHING` (PG/MySQL `INSERT IGNORE`-equivalent) only where verified.
+
+### 6.7 Savepoints
+
+Implement `SavePointerDialectorInterface`: `SAVEPOINT <name>` and `ROLLBACK TO SAVEPOINT <name>`.
+Names are quoted identifiers, matching GORM's `nested_transaction` usage.
+
+---
+
+## 7. Data types
+
+`DataTypeOf` is mode-driven. Rules that apply everywhere:
+
+1. An explicit `gorm:"type:..."` tag always passes through unchanged; the dialect never second-guesses it.
+2. String sizing: `Size` > 0 → `varchar(n)`-family; otherwise `DefaultStringSize`; otherwise the mode's
+   long-text type (`text`, `clob`, `longtext`, `nvarchar(max)`). No universal `191` default.
+3. Auto-increment primary keys emit `GENERATED BY DEFAULT AS IDENTITY`, an engine feature that is
+   independent of the compatibility mode. It is verified for `pg` in M1 and re-verified per mode in
+   M2/M3; until then it is a proposed mapping like every other row.
+4. `uint64` never maps to a signed 64-bit column: it maps to the mode's 20-digit exact type
+   (`numeric(20,0)` / `NUMBER(20,0)` / `decimal(20,0)`), and the README states that scanning requires
+   an exact-decimal path.
+5. Time columns use the driver's verified `time.Time` contract (years 1..9999); timezone-less modes use
+   `timestamp(p)`, and `timestamptz(p)` only where the mode supports it.
+6. Arrays and named types require explicit `type:` tags; `kingbase.Array[T]` scans rectangular text
+   arrays. GORM never infers an array from a Go slice.
+
+Proposed per-mode mappings (each row is an acceptance item for the mode it belongs to):
+
+**`pg` mode** (baseline, verified first)
+
+| `schema.DataType` | SQL type |
+| --- | --- |
+| Bool | `boolean` |
+| Int (8/16/32/64) | `smallint` / `integer` / `bigint` / `bigint` |
+| Uint (8/16/32) | `smallint` / `integer` / `bigint` |
+| Uint 64 | `numeric(20,0)` |
+| Float | `numeric(p,s)` / `real` / `double precision` |
+| String | `varchar(n)` / `text` |
+| Time | `timestamptz(p)` (default precision 6) |
+| Bytes | `bytea` |
+| Custom | pass-through `type:` tag |
+
+**`oracle` mode**
+
+| `schema.DataType` | SQL type |
+| --- | --- |
+| Bool | `boolean` (strict domain, decoded as `bool`). Oracle-style `NUMBER(1)` also scans into `bool` — `database/sql` converts int 0/1 — but it accepts 2..9, which then fail at scan time; use it only through an explicit `type:` tag for Oracle-schema interop |
+| Int (8/16/32/64) | `NUMBER(3,0)` / `NUMBER(5,0)` / `NUMBER(10,0)` / `NUMBER(19,0)` |
+| Uint 64 | `NUMBER(20,0)` |
+| Float | `NUMBER(p,s)` / `real` / `double precision` (verify `BINARY_FLOAT`) |
+| String | `VARCHAR2(n)` / `CLOB` |
+| Time | `TIMESTAMP(p)` / `TIMESTAMP WITH TIME ZONE` by tag |
+| Bytes | `BLOB` / `RAW(n)` |
+| Custom | pass-through |
+
+**`mysql` mode**
+
+| `schema.DataType` | SQL type |
+| --- | --- |
+| Bool | `boolean` (the driver decodes MySQL `BIT` as a bit string, never `bool`; `tinyint(1)` scans only 0/1, the same caveat as `NUMBER(1)`) |
+| Int (8/16/32/64) | `tinyint` / `smallint` / `int` / `bigint` |
+| Uint (8/16/32) | `smallint` / `int` / `bigint` |
+| Uint 64 | `decimal(20,0)` |
+| Float | `decimal(p,s)` / `float` / `double` |
+| String | `varchar(n)` / `longtext` |
+| Time | `datetime(p)` / `timestamp(p)` |
+| Bytes | `varbinary(n)` / `blob` |
+| Custom | pass-through |
+
+**`sqlserver` mode**
+
+| `schema.DataType` | SQL type |
+| --- | --- |
+| Bool | `bit` (the driver decodes SQLServer `bit` as `bool`) |
+| Int (8/16/32/64) | `smallint` / `smallint` / `int` / `bigint` |
+| Uint (8/16/32) | `smallint` / `int` / `bigint` |
+| Uint 64 | `decimal(20,0)` |
+| Float | `decimal(p,s)` / `real` / `float` |
+| String | `nvarchar(n)` / `nvarchar(max)` |
+| Time | `datetime` / `smalldatetime` (binary payload stays opaque; text form is wall clock) |
+| Bytes | `varbinary(n)` / `varbinary(max)` |
+| Custom | pass-through |
+
+Any row that live acceptance rejects is corrected in the profile **and** the matrix; a mapping is never
+"fixed" by relaxing a test.
+
+---
+
+## 8. Migrator
+
+The Migrator embeds `migrator.Migrator` and overrides the catalog readers of `gorm.Migrator`:
+
+| Override | Query strategy |
+| --- | --- |
+| `CurrentDatabase` | current database/schema names (`current_database()`, `current_schema()`) |
+| `GetTables` | `information_schema.tables` filtered by the current schema |
+| `TableType` | base table vs view from the same catalog |
+| `ColumnTypes` | `information_schema.columns` (type, length, precision, scale, nullable, default) plus `pg_catalog` for identity and default details where available |
+| `GetIndexes` | `pg_catalog` index views (`pg_indexes`/`pg_index`); `information_schema.statistics` fallback |
+| `GetTypeAliases` | the mode's type aliases that `ColumnTypes` can report |
+| `HasTable`, `HasColumn`, `HasIndex`, `HasConstraint` | derived from the readers above, never from error text |
+| `AutoMigrate`, `CreateTable`, `AddColumn`, `AlterColumn`, `RenameColumn`, `MigrateColumn`, `MigrateColumnUnique` | generic GORM flow, driven by this dialect's `DataTypeOf`/`FullDataTypeOf` and by `ColumnTypes` metadata |
+
+Feature flags (`Config.DontSupportRenameIndex`, `DontSupportRenameColumn`, `DontSupportNullAsDefaultValue`,
+…) are set per mode only where verified; the default is "supported", and a mode that rejects a DDL form
+gets its flag plus a regression test.
+
+`information_schema` is the primary catalog because it is standard and least likely to be hidden by a
+compatibility mode; `pg_catalog` is used only where it carries data `information_schema` lacks. Both are
+verified per mode in M2/M3. AutoMigrate never creates named types, arrays, or extensions.
+
+---
+
+## 9. Error translation
+
+`Translate(err)` uses `errors.As` for `*kingbase.Error` and maps `Code` (SQLSTATE):
+
+| SQLSTATE | GORM error |
+| --- | --- |
+| `23505` unique violation | `gorm.ErrDuplicatedKey` |
+| `23503` foreign key violation | `gorm.ErrForeignKeyViolated` |
+
+Rules:
+
+- Unmatched errors are returned unchanged; non-driver errors pass through.
+- Mode-specific server codes (Oracle-style `ORA-…`, MySQL errno) are mapped **only** after a live
+  capture proves what the PG-wire error actually carries in that mode. No code is added from
+  documentation or vendor folklore.
+- `*kingbase.UncertainError` is never converted into a retry-friendly error and never into a sentinel
+  that triggers GORM-side retries; it is returned as-is with the driver's message.
+- Translation is opt-in through `gorm.Config{TranslateError: true}`, as GORM requires.
+
+---
+
+## 10. Version and capability gating
+
+`version.go` records the raw `ServerVersion`, `ServerVersionNum` and `Release` strings from
+`ConnectionMetadata` and parses a best-effort numeric form (`V009R001C010`, `9.1.0`, …). It exposes:
+
+```go
+func (d *Dialector) ServerVersion() string
+func (d *Dialector) Mode() kdriver.CompatibilityMode
+func (d *Dialector) ModeVerified() bool
+```
+
+Rules:
+
+- **No feature gate exists until a live acceptance record justifies it.** The default for an unknown
+  version is "use only verified behaviour", not "assume the newest".
+- A gate may only *disable* a form; it may never enable an unverified one.
+- Version parsing failures are recorded, not fatal.
+
+---
+
+## 11. Driver extensions outside the Dialector
+
+`options.go` provides a single pinned-connection helper; it does not wrap the driver:
+
+```go
+// WithConn reuses the current *sql.Conn, or borrows one from a plain pool and returns it.
+// It rejects transaction contexts, whose owner must pass the *sql.Tx instead.
+func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (T, error)) (T, error)
+```
+
+- COPY (`CopyIn*`, `CopyOut`), cursors (`NewCursor`), listeners (`NewListener`), and `sql.Out` routine
+  arguments are documented with working examples instead of being re-exported.
+- Inside a transaction the caller passes the current `*sql.Tx`; `WithConn` refuses to borrow a second
+  connection, which would escape the transaction boundary.
+- Handles (cursor, listener, COPY statement) must not outlive their owning connection or transaction.
+- `ConnectionMetadata` is reachable through `WithConn` for per-connection diagnostics.
+
+---
+
+## 12. Test strategy
+
+1. **Offline unit tests** (no server): input exclusivity and mode precedence, `QuoteTo` cases,
+   `DataTypeOf` per mode, `BindVarTo`, `Explain`, `DefaultValueOf`, error translation, version parsing,
+   and DryRun SQL snapshots per mode.
+   `Initialize`'s metadata read is isolated behind an unexported injectable function so mode/version
+   resolution can be tested without a database; no public seam is added for tests.
+2. **Failure-path tests through `gorm.Open`**: prove that a failed `Initialize` leaves a caller-supplied
+   pool and an open transaction usable (GORM closes `db.DB()` on failure).
+3. **Integration tests**, build tag `integration`, one DSN per mode from the environment:
+   `KINGBASE_PG_DSN`, `KINGBASE_ORACLE_DSN`, `KINGBASE_MYSQL_DSN`, `KINGBASE_SQLSERVER_DSN`.
+   Coverage: CRUD, associations, transactions/savepoints, AutoMigrate and incremental DDL, generated-key
+   population (single and batch), upsert per mode, pagination, locking, type round-trips, and error
+   translation. A missing DSN is a **skip**, never a pass. Test functions are named `TestPg…`,
+   `TestOracle…`, `TestMySQL…`, `TestSQLServer…` so the documented `-run` filters select them; a filter
+   that matches no test reports success with nothing run and is never acceptance.
+4. **Cross-mode matrix runner** (`cmd/gorm-kbtest`, M3): one binary that runs the same case list against
+   every configured mode and writes a JSON report with pass/fail/skip/not-applicable counts, so mode
+   parity is measurable instead of asserted.
+
+---
+
+## 13. CI/CD
+
+| Workflow | Trigger | Content |
+| --- | --- | --- |
+| `ci.yml` | push/PR to `master`/`main`, manual | Matrix build + unit tests on Linux/Windows/macOS (CGO disabled), race + coverage on Linux, integration-suite **compile** check (`go test -tags=integration ./... -run '^$'`), gofmt/`go mod tidy -diff`, actionlint, golangci-lint |
+| `codeql.yml` | push/PR, weekly, manual | Go static analysis |
+| `release.yml` | tag `v*` | tests, build, changelog from git history, GitHub release |
+| `dependabot.yml` | weekly | grouped GitHub Actions and Go module updates |
+
+Rules:
+
+- CI never requires a live database. Live acceptance is an explicit, local, documented run; CI only
+  proves the integration suite compiles.
+- `golangci-lint` config is committed (`.golangci.yml`); `gofmt -l` and `go mod tidy -diff` must be clean.
+- `.gitattributes` normalizes every text file to LF (`* text=auto eol=lf`) so a Windows checkout with
+  `core.autocrlf=true` cannot make `gofmt -l` disagree with Linux CI.
+- A release is cut only from a commit whose development plan shows every M-phase task `✅` for the
+  claimed scope.
+
+---
+
+## 14. Milestones
+
+| Phase | Scope | Acceptance |
+| --- | --- | --- |
+| **M0** | Repository skeleton: module, docs, CI/CD, lint, gitignore, gitattributes | `go build ./...`, `go vet ./...`, `go mod tidy -diff` and `gofmt -l` clean; workflow files present; docs reviewed |
+| **M1** | Fully usable **`pg` mode**: Config/entry points, metadata-driven mode resolution, Initialize, quoting, placeholders, types, RETURNING create, Migrator, error translation | Offline snapshots pass; live PG-mode CRUD/associations/transactions/migrations/generated keys/upsert/pagination pass with recorded versions |
+| **M2** | **`oracle` and `mysql` modes**: type tables, upsert strategy, locking, pagination fallbacks, Migrator catalog verification, error codes | Live CRUD/migrations/upsert per mode, with every profile cell either confirmed or replaced by its verified fallback |
+| **M3** | **`sqlserver` mode**, `MERGE` upsert for oracle/sqlserver, cross-mode matrix runner, `compatibility.md`, extension bridge docs | Live sqlserver acceptance; matrix report across all four modes; documented extension examples |
+
+---
+
+## 15. Risks and open questions
+
+| # | Risk/question | Mitigation |
+| --- | --- | --- |
+| R1 | Compatibility modes may reject PG-native syntax (`LIMIT`, `ON CONFLICT`, `RETURNING`) | Fail closed; verify each form per mode in M2/M3; keep the verified fallback in the profile; record the outcome in `compatibility.md` |
+| R2 | The driver is pre-1.0 (`v0.1.0`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
+| R3 | `ModeVerified=false` (declared, no server evidence) could hide a mismatch | The driver already fails known conflicts; record and surface the flag, and document that unverified modes are best-effort |
+| R4 | Oracle-mode identifier case conventions differ from `"lowercase"` quoting | Always quote; never uppercase; document the deviation and its migration implication |
+| R5 | `uint64` and exact decimals do not map to native integers | Map to 20-digit exact types; document the scanning requirement; test boundaries |
+| R6 | `RETURNING` unsupported behind some proxies | `WithoutReturning` escape hatch with documented limits; never fall back to `MAX(id)` or replay writes |
+| R7 | GORM closes `db.DB()` when `Initialize` fails | Attach the pool last, detach on early failure, and test caller-pool usability through `gorm.Open` |
+| R8 | Numeric/money arrive as exact decimal text | Document `string`/scanner usage; test `float64` and `string` paths |
+| R9 | `sslmode` defaults to `require`; a plaintext listener fails to connect | Examples always pass `sslmode`; README explains the default and the no-downgrade rule |
+| R10 | MySQL mode is often mistaken for a MySQL server | Name the modes explicitly in docs and errors (`kingbase (mysql compatibility mode)`) |
+| R11 | `MERGE` upserts cannot be expressed through GORM's `VALUES` builder | Custom Create callback scoped to that profile, or fail closed; never emit a half-rewritten statement |
+| R12 | One mode per `*gorm.DB` is not obvious to users | Documented; the driver's connector pins the mode; mismatches fail at connect |
+
+---
+
+## 16. Open decisions
+
+| # | Decision | Default taken here |
+| --- | --- | --- |
+| D1 | Module path / GitHub owner | `github.com/cocosip/gorm-kingbase`, matching the driver and the reference project |
+| D2 | License | Pending owner decision; no license file is committed yet |
+| D3 | Minimum Go version | 1.26.0, the driver's baseline |
