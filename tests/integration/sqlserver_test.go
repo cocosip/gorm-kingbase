@@ -17,3 +17,5 @@ func TestSQLServerAutoMigrateIncremental(t *testing.T) {
 	runAutoMigrateIncremental(t, "KINGBASE_SQLSERVER_DSN")
 }
 func TestSQLServerConcurrentWrites(t *testing.T) { runConcurrentWrites(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerIndexDDL(t *testing.T)         { runIndexDDL(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerLegacyTimeColumn(t *testing.T) { runLegacyTimeColumn(t, "KINGBASE_SQLSERVER_DSN") }

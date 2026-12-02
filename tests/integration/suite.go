@@ -21,10 +21,14 @@ import (
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 
+	kdriver "github.com/cocosip/go-kingbase"
+
 	"github.com/cocosip/gorm-kingbase"
 )
 
 const testTable = "kb_it_users"
+
+const legacyTable = "kb_it_legacy"
 
 // kbUser is the model shared by every mode's cases.
 type kbUser struct {
@@ -484,4 +488,114 @@ func runConcurrentWrites(t *testing.T, env string) {
 	if count != workers {
 		t.Fatalf("count = %d, want %d", count, workers)
 	}
+}
+
+// runIndexDDL exercises the index overrides. The generic migrator spells the
+// catalog and DDL for MySQL, and pg_index's column list must be read without an
+// array literal because the SQL Server compatibility mode rejects `[]`.
+func runIndexDDL(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	if err := db.AutoMigrate(&kbUser{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	if err := db.Exec("CREATE INDEX kb_it_idx_name ON " + testTable + " (name, age)").Error; err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+	if !db.Migrator().HasIndex(&kbUser{}, "kb_it_idx_name") {
+		t.Fatal("HasIndex = false after CREATE INDEX")
+	}
+
+	indexes, err := db.Migrator().GetIndexes(&kbUser{})
+	if err != nil {
+		t.Fatalf("GetIndexes: %v", err)
+	}
+	var (
+		named gorm.Index
+		hasPK bool
+	)
+	for _, index := range indexes {
+		if index.Name() == "kb_it_idx_name" {
+			named = index
+		}
+		if primary, ok := index.PrimaryKey(); ok && primary {
+			hasPK = true
+		}
+	}
+	if named == nil {
+		t.Fatalf("GetIndexes = %v, want kb_it_idx_name", indexes)
+	}
+	if columns := named.Columns(); len(columns) != 2 || columns[0] != "name" || columns[1] != "age" {
+		t.Fatalf("index columns = %v, want [name age]", columns)
+	}
+	if !hasPK {
+		t.Fatalf("GetIndexes %v does not report the primary-key index", indexes)
+	}
+
+	if err := db.Migrator().RenameIndex(&kbUser{}, "kb_it_idx_name", "kb_it_idx_renamed"); err != nil {
+		t.Fatalf("RenameIndex: %v", err)
+	}
+	if !db.Migrator().HasIndex(&kbUser{}, "kb_it_idx_renamed") {
+		t.Fatal("renamed index is missing")
+	}
+	if db.Migrator().HasIndex(&kbUser{}, "kb_it_idx_name") {
+		t.Fatal("old index name still exists after RenameIndex")
+	}
+
+	if err := db.Migrator().DropIndex(&kbUser{}, "kb_it_idx_renamed"); err != nil {
+		t.Fatalf("DropIndex: %v", err)
+	}
+	if db.Migrator().HasIndex(&kbUser{}, "kb_it_idx_renamed") {
+		t.Fatal("index still exists after DropIndex")
+	}
+}
+
+// kbLegacyUser is migrated towards a table that already holds a zone-less time
+// column. AutoMigrate must leave that column alone: the server rejects the
+// implicit cast (SQLSTATE 42804), and converting it is a USING-clause decision
+// the caller owns.
+type kbLegacyUser struct {
+	ID        uint64 `gorm:"primaryKey"`
+	Name      string `gorm:"size:50"`
+	CreatedAt time.Time
+}
+
+func (kbLegacyUser) TableName() string { return legacyTable }
+
+func runLegacyTimeColumn(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	zoneLess := "timestamp"
+	if d, ok := db.Dialector.(*kingbase.Dialector); ok && d.Mode() == kdriver.ModeSQLServer {
+		zoneLess = "datetime"
+	}
+
+	_ = db.Migrator().DropTable(legacyTable)
+	t.Cleanup(func() { _ = db.Migrator().DropTable(legacyTable) })
+
+	create := fmt.Sprintf(
+		"CREATE TABLE %s (id bigint PRIMARY KEY, name varchar(50), created_at %s)", legacyTable, zoneLess)
+	if err := db.Exec(create).Error; err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	if err := db.AutoMigrate(&kbLegacyUser{}); err != nil {
+		t.Fatalf("AutoMigrate over a zone-less column: %v", err)
+	}
+
+	types, err := db.Migrator().ColumnTypes(legacyTable)
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	for _, column := range types {
+		if column.Name() != "created_at" {
+			continue
+		}
+		if got := strings.ToUpper(column.DatabaseTypeName()); !strings.Contains(got, "TIMESTAMP") && got != "DATETIME" {
+			t.Fatalf("created_at type = %s, want it left zone-less", got)
+		}
+		return
+	}
+	t.Fatal("created_at column missing after AutoMigrate")
 }

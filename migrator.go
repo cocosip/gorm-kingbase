@@ -76,15 +76,23 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 		return nil
 	}
 
+	generated := strings.ToLower(m.DataTypeOf(field))
 	name := strings.ToLower(strings.TrimSpace(columnType.DatabaseTypeName()))
 	if alias, ok := m.profile.typeAliases[name]; ok {
 		name = alias
+	}
+	if baseTypeOf(generated) == "timestamptz" && isZoneLessTime(name) {
+		// A zone-less column cannot be converted in place: the server rejects the
+		// implicit cast (SQLSTATE 42804), so AutoMigrate would fail on a table it
+		// should leave alone. Conversion needs an explicit USING clause, which is
+		// a migration decision, not a diff.
+		name = "timestamptz"
 	}
 
 	return m.Migrator.MigrateColumn(value, field, columnTypeView{
 		columnMetadata: columnType,
 		name:           name,
-		useLength:      isTextBase(baseTypeOf(strings.ToLower(m.DataTypeOf(field)))),
+		useLength:      isTextBase(baseTypeOf(generated)),
 	})
 }
 
@@ -103,6 +111,17 @@ func baseTypeOf(sqlType string) string {
 func isTextBase(base string) bool {
 	switch base {
 	case "varchar", "varchar2", "nvarchar", "char", "text":
+		return true
+	default:
+		return false
+	}
+}
+
+// isZoneLessTime reports whether a reported type stores a wall-clock time with no
+// zone, which cannot be widened to a zoned column without a USING clause.
+func isZoneLessTime(base string) bool {
+	switch base {
+	case "timestamp", "timestamp without time zone", "datetime", "smalldatetime", "datetime2":
 		return true
 	default:
 		return false
@@ -170,57 +189,89 @@ func (m Migrator) RenameIndex(value interface{}, oldName, newName string) error 
 
 // GetIndexes reads pg_index directly, because the generic implementation
 // reports "not supported" and information_schema carries no index columns on
-// PostgreSQL.
+// PostgreSQL. The column list is read as text and mapped through pg_attribute:
+// an array cast such as int2[] is rejected by the SQL Server compatibility mode,
+// which reads the brackets as a quoted identifier.
 func (m Migrator) GetIndexes(dst interface{}) ([]gorm.Index, error) {
 	indexes := make([]gorm.Index, 0)
 
 	err := m.RunWithValue(dst, func(stmt *gorm.Statement) error {
+		columns, err := m.columnNamesByAttnum(stmt.Table)
+		if err != nil {
+			return err
+		}
+
 		rows, err := m.DB.Raw(`
 SELECT i.relname AS index_name,
        ix.indisunique AS is_unique,
        ix.indisprimary AS is_primary,
-       a.attname AS column_name
+       ix.indkey::text AS key_attnums
 FROM pg_index AS ix
 JOIN pg_class AS i ON i.oid = ix.indexrelid
 JOIN pg_class AS t ON t.oid = ix.indrelid
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
-JOIN LATERAL unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) ON true
-JOIN pg_attribute AS a ON a.attrelid = t.oid AND a.attnum = k.attnum
 WHERE t.relname = ? AND n.nspname = current_schema()
-ORDER BY i.relname, k.ord`, stmt.Table).Rows()
+ORDER BY i.relname`, stmt.Table).Rows()
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rows.Close() }()
 
-		var current *migrator.Index
 		for rows.Next() {
 			var (
-				name    string
-				unique  bool
-				primary bool
-				column  string
+				name       string
+				unique     bool
+				primary    bool
+				keyAttnums string
 			)
-			if err := rows.Scan(&name, &unique, &primary, &column); err != nil {
+			if err := rows.Scan(&name, &unique, &primary, &keyAttnums); err != nil {
 				return err
 			}
 
-			if current == nil || current.NameValue != name {
-				current = &migrator.Index{
-					TableName:       stmt.Table,
-					NameValue:       name,
-					PrimaryKeyValue: sql.NullBool{Bool: primary, Valid: true},
-					UniqueValue:     sql.NullBool{Bool: unique, Valid: true},
-				}
-				indexes = append(indexes, current)
+			index := &migrator.Index{
+				TableName:       stmt.Table,
+				NameValue:       name,
+				PrimaryKeyValue: sql.NullBool{Bool: primary, Valid: true},
+				UniqueValue:     sql.NullBool{Bool: unique, Valid: true},
 			}
-			current.ColumnList = append(current.ColumnList, column)
+			for _, attnum := range strings.Fields(keyAttnums) {
+				// Attnum 0 is an expression column, which has no attribute name.
+				if column, ok := columns[attnum]; ok {
+					index.ColumnList = append(index.ColumnList, column)
+				}
+			}
+			indexes = append(indexes, index)
 		}
 
 		return rows.Err()
 	})
 
 	return indexes, err
+}
+
+// columnNamesByAttnum maps a table's attribute numbers to their column names, so
+// an index's indkey list can be read without an array literal.
+func (m Migrator) columnNamesByAttnum(table string) (map[string]string, error) {
+	rows, err := m.DB.Raw(`
+SELECT a.attnum::text AS attnum, a.attname AS column_name
+FROM pg_attribute AS a
+JOIN pg_class AS t ON t.oid = a.attrelid
+JOIN pg_namespace AS n ON n.oid = t.relnamespace
+WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0`, table).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	columns := make(map[string]string)
+	for rows.Next() {
+		var attnum, name string
+		if err := rows.Scan(&attnum, &name); err != nil {
+			return nil, err
+		}
+		columns[attnum] = name
+	}
+	return columns, rows.Err()
 }
 
 // TableType reads the table kind from information_schema; the generic

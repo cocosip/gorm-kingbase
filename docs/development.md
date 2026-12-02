@@ -7,7 +7,7 @@ tracks progress directly; this file is the single source of truth for "what is d
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
-go-kingbase v0.1.1, 2026-12-02): 36 integration tests pass (9 cases × 4 modes, zero skips), the offline
+go-kingbase v0.1.1, 2026-12-02): 44 integration tests pass (11 cases × 4 modes, zero skips), the offline
 suite is green, and `golangci-lint run --build-tags=integration ./...` reports 0 issues. Every mode's
 type spellings, pagination, locking, upsert, generated keys, DDL and error translation are covered by
 those tests; the evidence is recorded per mode in [compatibility.md](compatibility.md).
@@ -93,7 +93,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
 | G21 | Offline test suite | Unit + SQL snapshots for G10–G20 using a real offline configuration (external `Conn`, concrete `Mode`, `SkipInitializeWithVersion`) and a recording pool; failure paths through `gorm.Open`; no live database required | G10–G20 | `go test ./... -count=1` passes offline; no test requires a DSN | ✅ |
-| G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, generated keys (single and batch), upsert, pagination, locking, savepoints, AutoMigrate and incremental DDL, type round-trips including the uint64 boundary and NUL bytes in `bytea`, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | **Live 2026-12-02: KingbaseES V009R001C010, `server_version` 12.1, `mode=pg`, `ModeVerified=true`, go-kingbase v0.1.1 — 9 pass, 0 fail, 0 skip.** Missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ✅ |
+| G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, generated keys (single and batch), upsert, pagination, locking, savepoints, AutoMigrate and incremental DDL, index DDL, a zone-less-time guard, type round-trips including the uint64 boundary and NUL bytes in `bytea`, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | **Live 2026-12-02: KingbaseES V009R001C010, `server_version` 12.1, `mode=pg`, `ModeVerified=true`, go-kingbase v0.1.1 — 11 pass, 0 fail, 0 skip.** Missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ✅ |
 | G23 | Usage documentation | README: DSN/`sslmode` default, mode selection and precedence, one mode per DB, quoting case behavior, time column semantics, `uint64`/decimal scanning, `WithoutReturning` limits, extension pointers | G21, G22 | Review passes; every claim backed by a passing test or acceptance record | ✅ |
 
 ---
@@ -110,8 +110,8 @@ Live acceptance changed four planned decisions, each because the server contradi
 | G35 | Upsert (`mysql`) | Confirm `ON CONFLICT` live; the `ON DUPLICATE KEY UPDATE` fallback was only needed if `ON CONFLICT` was rejected | G17, G30 | **Live: `ON CONFLICT` accepted in MySQL mode; `ON DUPLICATE KEY UPDATE` is accepted too but unused** | ✅ |
 | G36 | Migrator (`oracle`) | Catalog readers verified in Oracle mode (`information_schema`, `pg_indexes`, `pg_index` all resolve); the driver's internal type names are normalized per mode; feature flags per verified behavior | G18, G31 | Integration: full AutoMigrate and incremental DDL in Oracle mode, with a regression guard that a repeated AutoMigrate issues no `ALTER TABLE` | ✅ |
 | G37 | Migrator (`mysql`) | Same for MySQL mode; index metadata path verified | G18, G32 | Integration: full AutoMigrate and incremental DDL in MySQL mode, same guard | ✅ |
-| G38 | `oracle` integration tests | `KINGBASE_ORACLE_DSN`: the shared case list (CRUD, generated keys, upsert, pagination/locking, savepoints, types, error translation, incremental DDL, concurrency); functions named `TestOracle…` | G31, G33, G34, G36 | **Live 2026-12-02: 9 pass, 0 fail, 0 skip, `mode=oracle`, `ModeVerified=true`** | ✅ |
-| G39 | `mysql` integration tests | `KINGBASE_MYSQL_DSN`: same coverage; quoting (double quotes accepted) and `RETURNING` confirmed; functions named `TestMySQL…` | G32, G33, G35, G37 | **Live 2026-12-02: 9 pass, 0 fail, 0 skip, `mode=mysql`, `ModeVerified=true`** | ✅ |
+| G38 | `oracle` integration tests | `KINGBASE_ORACLE_DSN`: the shared case list (CRUD, generated keys, upsert, pagination/locking, savepoints, types, error translation, incremental DDL, index DDL, the zone-less-time guard, concurrency); functions named `TestOracle…` | G31, G33, G34, G36 | **Live 2026-12-02: 11 pass, 0 fail, 0 skip, `mode=oracle`, `ModeVerified=true`** | ✅ |
+| G39 | `mysql` integration tests | `KINGBASE_MYSQL_DSN`: same coverage (including index DDL and the zone-less-time guard); quoting (double quotes accepted) and `RETURNING` confirmed; functions named `TestMySQL…` | G32, G33, G35, G37 | **Live 2026-12-02: 11 pass, 0 fail, 0 skip, `mode=mysql`, `ModeVerified=true`** | ✅ |
 | G40 | Mode documentation | README/docs: mode matrix, differences from Oracle/MySQL conventions, time and identity semantics, mode-specific limitations and error codes | G38, G39 | Review passes; every claim backed by an acceptance record | ✅ |
 
 ---
@@ -123,7 +123,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | G50 | `DataTypeOf` (`sqlserver`) | Table in design.md §7: `bit` for Bool (driver-decoded), `nvarchar`/`nvarchar(max)`, `varbinary(n)`/`varbinary(max)`, `timestamptz(p)` (zone-less `datetime` rejects the driver's offset text), and the sequence-backed `serial`/`bigserial` auto-increment key because `GENERATED … AS IDENTITY` is rejected and an `IDENTITY` column rejects explicit keys | G30 | Snapshot tests; live DDL, generated keys, upsert and AutoMigrate in G53 | ✅ |
 | G51 | Upsert (`oracle`/`sqlserver`) | Confirm `ON CONFLICT` live in both modes before building a `MERGE` create callback | G34, G38 | **Live: `ON CONFLICT` accepted in both modes, so no `MERGE` callback is needed; the evidence is recorded in compatibility.md** | ✅ |
 | G52 | Migrator (`sqlserver`) | Catalog readers verified in SQLServer mode; the driver's internal names normalized; the `nvarchar` size gap (the server reports no `character_maximum_length` in this mode) documented instead of worked around | G18, G50 | Integration: full AutoMigrate and incremental DDL in SQLServer mode, same guard | ✅ |
-| G53 | `sqlserver` integration tests | `KINGBASE_SQLSERVER_DSN`: the shared case list; functions named `TestSQLServer…` | G50, G51, G52 | **Live 2026-12-02: 9 pass, 0 fail, 0 skip, `mode=sqlserver`, `ModeVerified=true`** | ✅ |
+| G53 | `sqlserver` integration tests | `KINGBASE_SQLSERVER_DSN`: the shared case list (including index DDL and the zone-less-time guard); functions named `TestSQLServer…` | G50, G51, G52 | **Live 2026-12-02: 11 pass, 0 fail, 0 skip, `mode=sqlserver`, `ModeVerified=true`** | ✅ |
 | G54 | Cross-mode matrix runner | `cmd/gorm-kbtest`: one binary, shared case list, per-mode DSNs, JSON report with pass/fail/skip counts; a missing DSN marks cases skipped and any failure exits non-zero | G22, G38, G39, G53 | **Live 2026-12-02: `go run ./cmd/gorm-kbtest` — four modes, 11 cases each, pass=44 fail=0 skip=0, report written to `gorm-kbtest-report.json`** | ✅ |
 | G55 | Compatibility matrix | `docs/compatibility.md`: feature × mode × KingbaseES/GORM/driver version × validation status, including upsert and `RETURNING` limits | G38, G39, G53 | Review passes; no `verify` cell left in design.md §2.2 | ✅ |
 | G56 | Extension bridge | `options.go` `WithConn[T]`: reuse the current `*sql.Conn`, borrow from plain pools, unwrap a prepared-statement pool, reject transaction contexts; examples for COPY, cursors, listeners, `sql.Out` | G13 | Unit tests: borrow, reuse, transaction rejection, cancellation, error propagation, prepared-statement unwrap, unsupported pool; examples compile | ✅ |
@@ -192,3 +192,6 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 All tasks are complete: the four modes, the matrix runner, the extension bridge and the release
 paperwork each carry a live or offline acceptance record in their row.
+
+
+

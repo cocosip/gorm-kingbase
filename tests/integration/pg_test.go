@@ -13,3 +13,5 @@ func TestPgErrorTranslation(t *testing.T)       { runErrorTranslation(t, "KINGBA
 func TestPgTypes(t *testing.T)                  { runTypes(t, "KINGBASE_PG_DSN") }
 func TestPgAutoMigrateIncremental(t *testing.T) { runAutoMigrateIncremental(t, "KINGBASE_PG_DSN") }
 func TestPgConcurrentWrites(t *testing.T)       { runConcurrentWrites(t, "KINGBASE_PG_DSN") }
+func TestPgIndexDDL(t *testing.T)               { runIndexDDL(t, "KINGBASE_PG_DSN") }
+func TestPgLegacyTimeColumn(t *testing.T)       { runLegacyTimeColumn(t, "KINGBASE_PG_DSN") }

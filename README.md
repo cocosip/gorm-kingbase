@@ -22,10 +22,10 @@ server's `database_mode`: a conflict fails the connection instead of running SQL
 ## Status
 
 All four compatibility modes are **verified against a live KingbaseES deployment** (V009R001C010,
-`server_version` 12.1, go-kingbase v0.1.1, 2026-12-02): 36 integration tests pass (the same nine cases in
-each mode, zero skips) — CRUD, generated keys single and batch, upsert, pagination, locking, savepoints,
-incremental migrations, type round-trips and error translation. The accepted and rejected SQL forms are
-recorded in [docs/compatibility.md](docs/compatibility.md).
+`server_version` 12.1, go-kingbase v0.1.1, 2026-12-02): 44 integration tests pass (the same eleven cases
+in each mode, zero skips) — CRUD, generated keys single and batch, upsert, pagination, locking,
+savepoints, incremental migrations, index DDL, type round-trips and error translation. The accepted and
+rejected SQL forms are recorded in [docs/compatibility.md](docs/compatibility.md).
 
 ## Quick start
 

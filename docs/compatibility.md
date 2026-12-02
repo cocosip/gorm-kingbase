@@ -13,7 +13,7 @@ carried here.
 | Driver | `github.com/cocosip/go-kingbase` v0.1.1 |
 | GORM | `gorm.io/gorm` v1.31.2 |
 | Dialector | `github.com/cocosip/gorm-kingbase` (this module) |
-| Acceptance run | 2026-12-02, 9 integration cases per mode, 0 fail, 0 skip |
+| Acceptance run | 2026-12-02, 11 integration cases per mode, 0 fail, 0 skip |
 
 ## Feature × mode
 
@@ -119,7 +119,14 @@ joins all resolve in every mode, so the migrator has no per-mode catalog branch.
 - **SQL Server mode reports no character length.** The server itself returns a NULL
   `character_maximum_length` for `nvarchar`/`varchar` in that mode, so the driver cannot report a length
   and AutoMigrate cannot detect a string-size change. A size change must be applied by an explicit
-  migration in this mode.
+  migration in this mode. The other three modes report the length, and a `size:` change is applied there
+  (verified: `varchar(50)` → `varchar(120)`).
+- **AutoMigrate leaves a zone-less time column alone.** A legacy `timestamp`/`datetime` column cannot be
+  converted in place: the server rejects the implicit cast (`SQLSTATE 42804`), and converting it means
+  choosing a zone for the existing wall-clock values. AutoMigrate therefore reports the column as
+  equivalent and issues no `ALTER`; converting it is an explicit migration, for example
+  `ALTER TABLE t ALTER COLUMN created_at TYPE timestamptz(6) USING created_at AT TIME ZONE 'UTC'`.
+  This is verified per mode by a case that creates such a column and migrates over it.
 - **A `uint64` auto-increment key caps at 2^63-1** in every mode: the server only accepts integral
   identity columns (`SQLSTATE 22023`). A non-identity `uint64` column keeps the full 20 digits.
 - **No built-in type catalog for arrays or named types.** An array column needs an explicit `type:` tag;

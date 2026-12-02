@@ -15,3 +15,5 @@ func TestMySQLAutoMigrateIncremental(t *testing.T) {
 	runAutoMigrateIncremental(t, "KINGBASE_MYSQL_DSN")
 }
 func TestMySQLConcurrentWrites(t *testing.T) { runConcurrentWrites(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLIndexDDL(t *testing.T)         { runIndexDDL(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLLegacyTimeColumn(t *testing.T) { runLegacyTimeColumn(t, "KINGBASE_MYSQL_DSN") }
