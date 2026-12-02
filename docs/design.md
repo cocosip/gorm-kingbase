@@ -525,7 +525,7 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    `TestOracle…`, `TestMySQL…`, `TestSQLServer…` so the documented `-run` filters select them; a filter
    that matches no test reports success with nothing run and is never acceptance.
 4. **Cross-mode matrix runner** (`cmd/gorm-kbtest`, G54): one binary that runs the same case list against
-   every configured mode and writes a JSON report with pass/fail/skip/not-applicable counts, so mode
+  every configured mode and writes a JSON report with pass/fail/skip counts, so mode
    parity is measurable instead of asserted.
 
 ---

@@ -3,8 +3,8 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 33 / 38 completed, 0 in progress, 5 not started, 0 blocked. Next: G54 (cross-mode
-matrix runner).**
+**Current progress: 34 / 38 completed, 0 in progress, 4 not started, 0 blocked. Next: G56 (extension
+bridge `WithConn`).**
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
@@ -125,7 +125,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | G51 | Upsert (`oracle`/`sqlserver`) | Confirm `ON CONFLICT` live in both modes before building a `MERGE` create callback | G34, G38 | **Live: `ON CONFLICT` accepted in both modes, so no `MERGE` callback is needed; the evidence is recorded in compatibility.md** | ✅ |
 | G52 | Migrator (`sqlserver`) | Catalog readers verified in SQLServer mode; the driver's internal names normalized; the `nvarchar` size gap (the server reports no `character_maximum_length` in this mode) documented instead of worked around | G18, G50 | Integration: full AutoMigrate and incremental DDL in SQLServer mode, same guard | ✅ |
 | G53 | `sqlserver` integration tests | `KINGBASE_SQLSERVER_DSN`: the shared case list; functions named `TestSQLServer…` | G50, G51, G52 | **Live 2026-12-02: 9 pass, 0 fail, 0 skip, `mode=sqlserver`, `ModeVerified=true`** | ✅ |
-| G54 | Cross-mode matrix runner | `cmd/gorm-kbtest`: one binary, shared case list, per-mode DSNs, JSON report with pass/fail/skip/not-applicable | G22, G38, G39, G53 | Report produced for all four modes on one deployment; counts recorded here | ☐ |
+| G54 | Cross-mode matrix runner | `cmd/gorm-kbtest`: one binary, shared case list, per-mode DSNs, JSON report with pass/fail/skip counts; a missing DSN marks cases skipped and any failure exits non-zero | G22, G38, G39, G53 | **Live 2026-12-02: `go run ./cmd/gorm-kbtest` — four modes, 11 cases each, pass=44 fail=0 skip=0, report written to `gorm-kbtest-report.json`** | ✅ |
 | G55 | Compatibility matrix | `docs/compatibility.md`: feature × mode × KingbaseES/GORM/driver version × validation status, including upsert and `RETURNING` limits | G38, G39, G53 | Review passes; no `verify` cell left in design.md §2.2 | ✅ |
 | G56 | Extension bridge | `options.go` `WithConn[T]`: reuse the current `*sql.Conn`, borrow from plain pools, reject transaction contexts; examples for COPY, cursors, listeners, `sql.Out` | G13 | Unit tests: borrow/return, reuse, transaction rejection, cancellation; examples compile | ☐ |
 | G57 | Extension documentation | README/docs: COPY, cursor, listener, routine OUT, per-connection metadata, transaction boundaries | G56 | Review passes; examples compile and match driver signatures | ☐ |
@@ -187,5 +187,5 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 ---
 
-> G05, G23, G54, G56 and G57 are outside the mode delivery commitment; they complete the release
-> paperwork, the documented usage surface, the matrix runner and the extension bridge.
+> G05, G23, G56 and G57 are outside the mode delivery commitment; they complete the release paperwork,
+> the documented usage surface and the extension bridge.
