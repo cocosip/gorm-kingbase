@@ -164,7 +164,7 @@ func (m Migrator) HasIndex(value interface{}, name string) bool {
 
 		return m.DB.Raw(
 			"SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? AND indexname = ?",
-			stmt.Table, name,
+			truncateIdentifier(stmt.Table), truncateIdentifier(name),
 		).Row().Scan(&count)
 	})
 	if err != nil {
@@ -172,6 +172,20 @@ func (m Migrator) HasIndex(value interface{}, name string) bool {
 	}
 
 	return count > 0
+}
+
+// HasTable overrides the generic lookup so the compared name is truncated the way
+// the server stores it: the MySQL compatibility mode keeps the untruncated string
+// in information_schema, where a longer name would never match.
+func (m Migrator) HasTable(value interface{}) bool {
+	var count int64
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Raw(
+			"SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'",
+			truncateIdentifier(stmt.Table),
+		).Row().Scan(&count)
+	})
+	return err == nil && count > 0
 }
 
 // DropIndex overrides the generic MySQL "DROP INDEX name ON table" form.
@@ -183,7 +197,7 @@ func (m Migrator) DropIndex(value interface{}, name string) error {
 			}
 		}
 
-		return m.DB.Exec("DROP INDEX IF EXISTS ?", clause.Column{Name: name}).Error
+		return m.DB.Exec("DROP INDEX IF EXISTS ?", clause.Column{Name: truncateIdentifier(name)}).Error
 	})
 }
 
@@ -200,7 +214,8 @@ func (m Migrator) RenameIndex(value interface{}, oldName, newName string) error 
 		}
 
 		return m.DB.Exec("ALTER INDEX ? RENAME TO ?",
-			clause.Column{Name: oldName}, clause.Column{Name: newName}).Error
+			clause.Column{Name: truncateIdentifier(oldName)},
+			clause.Column{Name: truncateIdentifier(newName)}).Error
 	})
 }
 

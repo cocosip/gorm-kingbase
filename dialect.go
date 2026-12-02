@@ -231,27 +231,58 @@ func writeIdentifier(writer clause.Writer, part string) {
 		_, _ = writer.WriteString(part)
 		return
 	}
+	part = truncateIdentifier(part)
 	_ = writer.WriteByte('"')
 	_, _ = writer.WriteString(strings.ReplaceAll(part, `"`, `""`))
 	_ = writer.WriteByte('"')
 }
 
+// maxIdentifierBytes is the identifier limit the server enforces: a longer name
+// is stored truncated, so every generated name is cut to the same length.
+const maxIdentifierBytes = 63
+
+// truncateIdentifier cuts a name to the server's limit, keeping the spelling the
+// server stores so a later catalog lookup compares the same name.
+func truncateIdentifier(name string) string {
+	if len(name) <= maxIdentifierBytes {
+		return name
+	}
+	return name[:maxIdentifierBytes]
+}
+
 // isQuotedIdentifier reports whether the segment is already quoted in a form the
 // driver accepts: PostgreSQL double quotes, MySQL backticks or SQL Server
-// brackets.
+// brackets. A malformed pre-quoted name is escaped like any other name, so the
+// result is always balanced.
 func isQuotedIdentifier(s string) bool {
 	if len(s) < 2 {
 		return false
 	}
 	switch {
 	case s[0] == '"' && s[len(s)-1] == '"':
-		return true
+		return balancedQuoting(s[1:len(s)-1], `""`, `"`)
 	case s[0] == '`' && s[len(s)-1] == '`':
-		return true
+		return balancedQuoting(s[1:len(s)-1], "``", "`")
 	case s[0] == '[' && s[len(s)-1] == ']':
-		return true
+		return balancedQuoting(s[1:len(s)-1], "]]", "]")
 	}
 	return false
+}
+
+// balancedQuoting reports whether every delimiter inside a quoted identifier
+// appears only in its doubled escape form.
+func balancedQuoting(content, escaped, delimiter string) bool {
+	for index := 0; index < len(content); {
+		switch {
+		case strings.HasPrefix(content[index:], escaped):
+			index += len(escaped)
+		case strings.HasPrefix(content[index:], delimiter):
+			return false
+		default:
+			index++
+		}
+	}
+	return true
 }
 
 // BindVarTo implements gorm.Dialector. The driver rewrites ? to $n per

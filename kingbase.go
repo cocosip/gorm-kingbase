@@ -43,9 +43,11 @@ type Config struct {
 	// DisableDatetimePrecision emits timestamp types without a precision.
 	DisableDatetimePrecision bool
 
-	// WithoutReturning drops RETURNING from the create clauses. Only use it for
-	// a proxy that rejects RETURNING: key population then relies on the driver's
-	// opt-in LastInsertId capture, which also requires get_last_insert_id=true.
+	// WithoutReturning drops RETURNING from the create clauses, for a proxy that
+	// rejects it. A generated key cannot be read back without RETURNING: supply
+	// the key yourself, or enable the driver's get_last_insert_id, which recovers
+	// it in pg mode only (the identity column does not set MySQL mode's
+	// LAST_INSERT_ID, and the other modes have no capture).
 	WithoutReturning bool
 
 	// SkipInitializeWithVersion skips version recording. It never skips mode

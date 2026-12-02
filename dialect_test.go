@@ -21,6 +21,11 @@ func TestQuoteTo(t *testing.T) {
 		{`"already_quoted"`, `"already_quoted"`},
 		{"`backtick`", "`backtick`"},
 		{"[bracket]", "[bracket]"},
+		// A pre-quoted segment that is not well formed falls back to escaping, so
+		// the emitted identifier never carries a lone quote.
+		{`"broken"name"`, `"""broken""name"""`},
+		// The server keeps 63 bytes, so the dialect writes the same truncated name.
+		{strings.Repeat("a", 70), `"` + strings.Repeat("a", 63) + `"`},
 	}
 
 	for _, tc := range cases {
