@@ -1,0 +1,19 @@
+//go:build integration
+
+package integration
+
+import "testing"
+
+func TestSQLServerCRUD(t *testing.T)          { runCRUD(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerGeneratedKeys(t *testing.T) { runGeneratedKeys(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerUpsert(t *testing.T)        { runUpsert(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerPaginationAndLocking(t *testing.T) {
+	runPaginationAndLocking(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerSavepoint(t *testing.T)        { runSavepoint(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerErrorTranslation(t *testing.T) { runErrorTranslation(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerTypes(t *testing.T)            { runTypes(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerAutoMigrateIncremental(t *testing.T) {
+	runAutoMigrateIncremental(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerConcurrentWrites(t *testing.T) { runConcurrentWrites(t, "KINGBASE_SQLSERVER_DSN") }

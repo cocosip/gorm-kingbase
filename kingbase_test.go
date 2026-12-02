@@ -141,32 +141,38 @@ func TestInitializeRejectsInvalidInputs(t *testing.T) {
 }
 
 func TestResolveProfile(t *testing.T) {
-	if _, err := resolveProfile(kdriver.ModePG); err != nil {
-		t.Fatalf("pg profile: %v", err)
-	}
-
-	for _, mode := range []kdriver.CompatibilityMode{kdriver.ModeOracle, kdriver.ModeMySQL, kdriver.ModeSQLServer} {
-		if _, err := resolveProfile(mode); err == nil {
-			t.Fatalf("mode %s resolved without an error; unimplemented modes must fail closed", mode)
-		} else if !strings.Contains(err.Error(), mode.String()) {
-			t.Fatalf("mode %s error %q does not name the mode", mode, err)
+	for _, mode := range []kdriver.CompatibilityMode{
+		kdriver.ModePG, kdriver.ModeOracle, kdriver.ModeMySQL, kdriver.ModeSQLServer,
+	} {
+		profile, err := resolveProfile(mode)
+		if err != nil {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+		if profile.name != mode.String() {
+			t.Fatalf("mode %s resolved to profile %q", mode, profile.name)
 		}
 	}
 
 	if _, err := resolveProfile(kdriver.ModeAuto); err == nil {
 		t.Fatal("auto mode resolved without a server report")
 	}
+
+	if _, err := resolveProfile(kdriver.CompatibilityMode(99)); err == nil {
+		t.Fatal("unknown mode resolved to a profile")
+	}
 }
 
-func TestInitializeRejectsUnimplementedMode(t *testing.T) {
+// TestInitializeRejectsUnknownMode proves the fail-closed path for a mode that
+// has no profile.
+func TestInitializeRejectsUnknownMode(t *testing.T) {
 	cfg := offlineConfig()
-	cfg.Mode = kdriver.ModeOracle
+	cfg.Mode = kdriver.CompatibilityMode(99)
 
 	db, err := gorm.Open(&Dialector{Config: &cfg}, &gorm.Config{DryRun: true, DisableAutomaticPing: true})
 	if err == nil {
-		t.Fatal("gorm.Open succeeded for oracle mode, want a fail-closed error")
+		t.Fatal("gorm.Open succeeded for an unknown mode, want a fail-closed error")
 	}
-	if !strings.Contains(err.Error(), "not supported yet") {
+	if !strings.Contains(err.Error(), "unknown compatibility mode") {
 		t.Fatalf("error = %q, want a fail-closed error", err)
 	}
 
@@ -174,6 +180,24 @@ func TestInitializeRejectsUnimplementedMode(t *testing.T) {
 	// attached before the failure would be closed behind the caller's back.
 	if db != nil && db.ConnPool != nil {
 		t.Fatalf("failed gorm.Open attached a pool of type %T", db.ConnPool)
+	}
+}
+
+// TestInitializeAllModesOffline proves every supported mode initializes without
+// a server when a mode is declared and the version read is skipped.
+func TestInitializeAllModesOffline(t *testing.T) {
+	for _, mode := range []kdriver.CompatibilityMode{
+		kdriver.ModePG, kdriver.ModeOracle, kdriver.ModeMySQL, kdriver.ModeSQLServer,
+	} {
+		t.Run(mode.String(), func(t *testing.T) {
+			db, dialector := openOffline(t, offlineConfigFor(mode))
+			if got := dialector.Mode(); got != mode {
+				t.Fatalf("Mode() = %s, want %s", got, mode)
+			}
+			if db == nil {
+				t.Fatal("gorm.Open returned a nil DB")
+			}
+		})
 	}
 }
 

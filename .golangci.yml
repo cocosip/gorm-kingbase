@@ -25,3 +25,14 @@ linters:
           - goconst
           # Test helpers keep general signatures because each mode adds a call.
           - unparam
+      # The integration suite is shared case code outside *_test.go; its fixture
+      # strings repeat for the same reason as the unit tests.
+      - path: tests/integration/
+        linters:
+          - goconst
+          - unparam
+      # The dialect, type and migrator files are spelling tables: a SQL type
+      # name legitimately appears once per compatibility mode.
+      - path: (dialect|datatype|migrator)\.go
+        linters:
+          - goconst

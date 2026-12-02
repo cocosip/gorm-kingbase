@@ -90,20 +90,42 @@ func TestIsTextBase(t *testing.T) {
 	}
 }
 
-func TestTypeAliasesCoverGeneratedSpellings(t *testing.T) {
-	// Every alias target must be a base type this dialect can generate, otherwise
-	// the MigrateColumn normalization would compare against a name that never
-	// appears in generated DDL.
-	generated := []string{"smallint", "integer", "bigint", "real", "double precision", "boolean",
-		"varchar", "char", "text", "timestamptz", "timestamp", "numeric", "bytea"}
-	known := make(map[string]bool, len(generated))
-	for _, name := range generated {
-		known[name] = true
+// TestTypeAliases pins the internal-name equivalences each mode needs, so a
+// driver column report never turns into a spurious ALTER on every AutoMigrate.
+func TestTypeAliases(t *testing.T) {
+	cases := []struct {
+		mode     kdriver.CompatibilityMode
+		reported string
+		want     string
+	}{
+		{kdriver.ModePG, "INT8", "bigint"},
+		{kdriver.ModePG, "FLOAT8", "double precision"},
+		{kdriver.ModePG, "FLOAT4", "real"},
+
+		{kdriver.ModeOracle, "INT8", "bigint"},
+		{kdriver.ModeOracle, "BYTEA", "blob"},
+		{kdriver.ModeOracle, "VARCHAR", "varchar2"},
+		{kdriver.ModeOracle, "TEXT", "clob"},
+
+		{kdriver.ModeMySQL, "INT8", "bigint"},
+		{kdriver.ModeMySQL, "FLOAT8", "double"},
+		{kdriver.ModeMySQL, "NUMERIC", "decimal"},
+		{kdriver.ModeMySQL, "BYTEA", "blob"},
+		{kdriver.ModeMySQL, "TEXT", "longtext"},
+
+		{kdriver.ModeSQLServer, "INT8", "bigint"},
+		{kdriver.ModeSQLServer, "FLOAT8", "float"},
+		{kdriver.ModeSQLServer, "NUMERIC", "decimal"},
+		{kdriver.ModeSQLServer, "BYTEA", "varbinary"},
 	}
 
-	for reported, alias := range typeAliases {
-		if !known[alias] {
-			t.Errorf("alias %q -> %q is not a generated base type", reported, alias)
+	for _, tc := range cases {
+		profile, err := resolveProfile(tc.mode)
+		if err != nil {
+			t.Fatalf("profile %s: %v", tc.mode, err)
+		}
+		if got := profile.typeAliases[strings.ToLower(tc.reported)]; got != tc.want {
+			t.Errorf("mode %s alias %q = %q, want %q", tc.mode, tc.reported, got, tc.want)
 		}
 	}
 }

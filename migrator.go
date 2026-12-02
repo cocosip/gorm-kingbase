@@ -17,26 +17,17 @@ import (
 // the generic implementation spells for MySQL are overridden here.
 type Migrator struct {
 	migrator.Migrator
+	// profile is the effective mode's type equivalences, used to normalize the
+	// driver's column metadata before GORM's comparison runs.
+	profile modeProfile
 }
 
 // Migrator implements gorm.Dialector.
 func (d *Dialector) Migrator(db *gorm.DB) gorm.Migrator {
-	return Migrator{Migrator: migrator.Migrator{Config: migrator.Config{DB: db, Dialector: d}}}
-}
-
-// typeAliases maps the internal names the server reports in column metadata to
-// the SQL spellings DataTypeOf generates.
-var typeAliases = map[string]string{
-	"int2":                        "smallint",
-	"int4":                        "integer",
-	"int8":                        "bigint",
-	"float4":                      "real",
-	"float8":                      "double precision",
-	"bool":                        "boolean",
-	"character varying":           "varchar",
-	"character":                   "char",
-	"timestamp with time zone":    "timestamptz",
-	"timestamp without time zone": "timestamp",
+	return Migrator{
+		Migrator: migrator.Migrator{Config: migrator.Config{DB: db, Dialector: d}},
+		profile:  d.profile,
+	}
 }
 
 // columnTypeView presents a live column the way this dialect's type spellings are
@@ -86,7 +77,7 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 	}
 
 	name := strings.ToLower(strings.TrimSpace(columnType.DatabaseTypeName()))
-	if alias, ok := typeAliases[name]; ok {
+	if alias, ok := m.profile.typeAliases[name]; ok {
 		name = alias
 	}
 
@@ -111,7 +102,7 @@ func baseTypeOf(sqlType string) string {
 // compare, which is the only case where Length is meaningful.
 func isTextBase(base string) bool {
 	switch base {
-	case "varchar", "char", "text":
+	case "varchar", "varchar2", "nvarchar", "char", "text":
 		return true
 	default:
 		return false

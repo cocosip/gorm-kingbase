@@ -147,7 +147,7 @@ func (d *Dialector) Initialize(db *gorm.DB) error {
 	}
 
 	createClauses := []string{"INSERT", "VALUES", "ON CONFLICT"}
-	if profile.returning && !d.Config.WithoutReturning {
+	if !d.Config.WithoutReturning {
 		createClauses = append(createClauses, "RETURNING")
 	}
 	callbacks.RegisterDefaultCallbacks(db, &callbacks.Config{CreateClauses: createClauses})

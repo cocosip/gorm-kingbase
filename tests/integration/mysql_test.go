@@ -1,0 +1,17 @@
+//go:build integration
+
+package integration
+
+import "testing"
+
+func TestMySQLCRUD(t *testing.T)                 { runCRUD(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLGeneratedKeys(t *testing.T)        { runGeneratedKeys(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLUpsert(t *testing.T)               { runUpsert(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLPaginationAndLocking(t *testing.T) { runPaginationAndLocking(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLSavepoint(t *testing.T)            { runSavepoint(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLErrorTranslation(t *testing.T)     { runErrorTranslation(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLTypes(t *testing.T)                { runTypes(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLAutoMigrateIncremental(t *testing.T) {
+	runAutoMigrateIncremental(t, "KINGBASE_MYSQL_DSN")
+}
+func TestMySQLConcurrentWrites(t *testing.T) { runConcurrentWrites(t, "KINGBASE_MYSQL_DSN") }
