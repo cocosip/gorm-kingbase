@@ -615,7 +615,7 @@ remaining M3 items.
 | R13 | `[]byte` parameters were sent as UTF-8 text, so non-UTF-8 `bytea` values failed (SQLSTATE 22021) | Fixed in go-kingbase v0.1.1; the dependency is pinned and `TestPgTypes` writes NUL and `0xff` bytes so a regression fails loudly |
 | R14 | Driver column metadata reports internal type names and byte widths, which GORM's migrator misreads | `Migrator.MigrateColumn` normalizes the view per mode (§8); `Test*AutoMigrateIncremental` re-runs `AutoMigrate` against a live database and asserts that no `ALTER TABLE` is issued |
 | R15 | Zone-less time columns shift the instant, and SQL Server's `datetime` rejects the driver's offset text | Every mode defaults to `timestamptz(p)`; a zone-less column needs an explicit `type:` tag and caller-managed zones |
-| R16 | SQL Server mode reports no character length, so AutoMigrate cannot detect a string-size change there | Documented in compatibility.md; a size change needs an explicit migration in that mode |
+| R16 | The driver exposes no character length in SQL Server mode, although the server keeps `atttypmod`, so AutoMigrate cannot detect a string-size change there | Documented in compatibility.md; the driver can expose the length, and a size change needs an explicit migration meanwhile. Handed back to go-kingbase |
 | R17 | The driver captures `LastInsertId` only in `pg` mode, so `WithoutReturning` cannot recover a generated key elsewhere | Documented: supply the key, or keep `RETURNING`. Handed back to go-kingbase |
 | R18 | The driver's timestamptz decoder rejects the year 10000 text a UTC+8 session renders for an instant at the end of 9999 | Documented; the boundary test uses the last full year. Handed back to go-kingbase |
 
