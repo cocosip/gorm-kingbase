@@ -141,4 +141,5 @@ Live acceptance runs are explicit and local; each mode takes its own DSN
 
 ## License
 
-Pending owner decision (see [docs/design.md](docs/design.md) §16).
+Apache License 2.0 — see [LICENSE](LICENSE). The license matches the base driver
+[go-kingbase](https://github.com/cocosip/go-kingbase), which is also Apache-2.0.

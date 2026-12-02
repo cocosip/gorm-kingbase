@@ -3,8 +3,7 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 37 / 38 completed, 0 in progress, 1 not started, 0 blocked. Next: G05 (license
-file), which needs the owner's decision.**
+**Current progress: 38 / 38 completed, 0 in progress, 0 not started, 0 blocked. All tasks are done.**
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
@@ -47,7 +46,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 
 | Phase | Goal | Design sections | Status |
 | --- | --- | --- | --- |
-| M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore | §3, §13 | ◐ |
+| M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore, license | §3, §13 | ✅ |
 | M1 | **Fully usable `pg` mode** (first usable release) | §4–§10 | ✅ |
 | M2 | Usable `oracle` and `mysql` modes | §2, §6, §7, §8, §9 | ✅ |
 | M3 | `sqlserver` mode, matrix runner, compatibility matrix, extension docs | §2, §6.6, §11, §12 | ✅ |
@@ -62,7 +61,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | G02 | README skeleton | Purpose, supported modes, quick start matching design.md §4, documentation index, `sslmode` default warning | G01 | Review passes | ✅ |
 | G03 | CI/CD skeleton | `.github/workflows/ci.yml` (matrix build + vet + tests, race/coverage, integration compile check, gofmt, `go mod tidy -diff`, actionlint, golangci-lint), `codeql.yml`, `release.yml`, `dependabot.yml`, `.golangci.yml`, `.gitignore`, `.gitattributes` (LF normalization) | G01 | Workflow files present and lint-clean; local equivalents (`gofmt -l`, `go mod tidy -diff`, `go test ./...`) pass | ✅ |
 | G04 | Design and development documents | `docs/design.md`, `docs/development.md` in English, consistent cross-references | — | Review passes | ✅ |
-| G05 | License file | Owner decision on the license; add `LICENSE` and the README statement | — | File present and referenced | ☐ |
+| G05 | License file | Owner decision on the license; add `LICENSE` and the README statement | — | Apache-2.0 chosen by the owner; `LICENSE` is the canonical text (byte-identical to the base driver's) and the README and design §16 D2 state it | ✅ |
 
 ---
 
@@ -191,5 +190,5 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 ---
 
-> G05, G23, G56 and G57 are outside the mode delivery commitment; they complete the release paperwork,
-> the documented usage surface and the extension bridge.
+All tasks are complete: the four modes, the matrix runner, the extension bridge and the release
+paperwork each carry a live or offline acceptance record in their row.

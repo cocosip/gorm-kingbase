@@ -610,5 +610,5 @@ remaining M3 items.
 | # | Decision | Default taken here |
 | --- | --- | --- |
 | D1 | Module path / GitHub owner | `github.com/cocosip/gorm-kingbase`, matching the driver and the reference project |
-| D2 | License | Pending owner decision; no license file is committed yet |
+| D2 | License | Apache License 2.0, matching the base driver; `LICENSE` is committed and the README states it |
 | D3 | Minimum Go version | 1.26.0, the driver's baseline |
