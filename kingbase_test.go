@@ -201,6 +201,29 @@ func TestInitializeAllModesOffline(t *testing.T) {
 	}
 }
 
+// TestFailedOpenLeavesCallerPoolUsable proves the ownership contract from design
+// §5.2: gorm.Open closes whatever db.DB() reports after a failed Initialize, so a
+// caller-supplied pool must not be attached before the failure, and it stays
+// usable afterwards.
+func TestFailedOpenLeavesCallerPoolUsable(t *testing.T) {
+	sqlDB := fakeSQLDB(t)
+
+	cfg := Config{Conn: sqlDB, Mode: kdriver.CompatibilityMode(99), SkipInitializeWithVersion: true}
+	if _, err := gorm.Open(&Dialector{Config: &cfg}, &gorm.Config{DryRun: true, DisableAutomaticPing: true}); err == nil {
+		t.Fatal("gorm.Open succeeded for an unknown mode")
+	}
+
+	if err := sqlDB.Ping(); err != nil {
+		t.Fatalf("caller pool was closed by the failed gorm.Open: %v", err)
+	}
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		t.Fatalf("caller pool cannot begin a transaction: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("caller transaction rollback: %v", err)
+	}
+}
 func TestApplyInstallsIdentifierLimitOnlyWhenUnset(t *testing.T) {
 	dialector := &Dialector{Config: &Config{}}
 

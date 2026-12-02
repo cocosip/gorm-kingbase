@@ -493,17 +493,23 @@ Rules:
 `options.go` provides a single pinned-connection helper; it does not wrap the driver:
 
 ```go
-// WithConn reuses the current *sql.Conn, or borrows one from a plain pool and returns it.
-// It rejects transaction contexts, whose owner must pass the *sql.Tx instead.
+// WithConn reuses the current *sql.Conn, or borrows one from a plain pool and
+// returns it. It rejects transaction contexts, whose owner must pass the
+// *sql.Tx instead. It returns fn's value alongside fn's error.
 func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (T, error)) (T, error)
 ```
 
-- COPY (`CopyIn*`, `CopyOut`), cursors (`NewCursor`), listeners (`NewListener`), and `sql.Out` routine
-  arguments are documented with working examples instead of being re-exported.
-- Inside a transaction the caller passes the current `*sql.Tx`; `WithConn` refuses to borrow a second
-  connection, which would escape the transaction boundary.
-- Handles (cursor, listener, COPY statement) must not outlive their owning connection or transaction.
+- `WithConn` handles three pool shapes: the `*sql.Conn` a statement is already pinned to (used as is),
+  a plain `*sql.DB` (a connection is borrowed and returned), and a `*gorm.PreparedStmtDB` (unwrapped,
+  because the statement cache is irrelevant to a raw handle). A `*sql.Tx` yields
+  `ErrTransactionConnection`; no statement is ever run on a second connection inside a transaction.
+- COPY IN (`CopyIn*`) must run on the transaction's `*sql.Tx` (the driver serves `COPY … FROM STDIN`
+  through `Tx.Prepare` only), COPY OUT is read through `conn.QueryContext`, a cursor belongs to its
+  transaction, and a listener owns its own connection. Handles must not outlive their owner.
+- `sql.Out` routine arguments need no helper: GORM's `Raw` already passes `sql.Out` through.
 - `ConnectionMetadata` is reachable through `WithConn` for per-connection diagnostics.
+- `example_test.go` carries compile-checked examples for COPY OUT, COPY IN, cursors, listeners,
+  `sql.Out` and `ConnectionMetadata`; they carry no output block because they need a live deployment.
 
 ---
 
@@ -516,7 +522,9 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    server, and a recording pool captures the SQL that DDL and DML would send. No unexported test seam
    exists.
 2. **Failure-path tests through `gorm.Open`**: prove that a failed `Initialize` leaves a caller-supplied
-   pool and an open transaction usable (GORM closes `db.DB()` on failure).
+   pool and an open transaction usable (GORM closes `db.DB()` on failure). Implemented as
+   `TestFailedOpenLeavesCallerPoolUsable`, with `TestInitializeRejectsInvalidInputs` covering the input
+   branches.
 3. **Integration tests**, build tag `integration`, one DSN per mode from the environment:
    `KINGBASE_PG_DSN`, `KINGBASE_ORACLE_DSN`, `KINGBASE_MYSQL_DSN`, `KINGBASE_SQLSERVER_DSN`.
    Coverage: CRUD, associations, transactions/savepoints, AutoMigrate and incremental DDL, generated-key

@@ -16,6 +16,9 @@ same package:
 `auto` lets the driver discover the mode from the server; it fails at connect when the server reports no
 evidence, so a mode is never guessed. One `*gorm.DB` carries exactly one mode.
 
+`Config.Mode` overrides the DSN's `compatibility_mode`, and a declared mode is validated against the
+server's `database_mode`: a conflict fails the connection instead of running SQL against the wrong mode.
+
 ## Status
 
 All four compatibility modes are **verified against a live KingbaseES deployment** (V009R001C010,
@@ -78,6 +81,37 @@ documents). An external `Conn` requires a concrete `Mode`.
   driver's opt-in `get_last_insert_id`, which cannot populate batch inserts.
 - **Errors**: `TranslateError: true` maps SQLSTATE `23505` to `gorm.ErrDuplicatedKey` and `23503` to
   `gorm.ErrForeignKeyViolated`; an uncertain execution is never rewritten into a retryable error.
+
+## Driver extensions
+
+GORM's `Dialector` interface cannot express COPY, cursors, listeners or routine OUT parameters, so the
+dialect exposes the driver's own API through one bridge instead of re-exporting it:
+
+```go
+// Read a COPY ... TO STDOUT stream on a borrowed connection.
+rows, err := kingbase.WithConn(db, func(ctx context.Context, conn *sql.Conn) (*sql.Rows, error) {
+	return conn.QueryContext(ctx, `COPY (SELECT id, name FROM users) TO STDOUT`)
+})
+
+// Per-connection diagnostics instead of a probe query.
+meta, err := kingbase.WithConn(db, func(_ context.Context, conn *sql.Conn) (kdriver.ServerMetadata, error) {
+	return kdriver.ConnectionMetadata(conn)
+})
+```
+
+- `WithConn` reuses the connection a statement is already pinned to, or borrows one from a plain pool
+  and returns it. Inside a transaction it fails with `ErrTransactionConnection`: the owner uses the
+  current `*sql.Tx`, because a second connection would escape the transaction.
+- `COPY … FROM STDIN` runs on the transaction's `*sql.Tx` through `kdriver.CopyIn` (`Tx.Prepare`, one
+  `Exec` per row, then a zero-argument `Exec` to finish). `COPY … TO STDOUT` is read with
+  `conn.QueryContext`.
+- A cursor belongs to its transaction: `kdriver.NewCursor(sqlTx, name)`, then `Fetch`/`FetchAll`/`Close`.
+  A listener owns its own connection: `kdriver.NewListener(ctx, cfg, channels...)`, never the GORM pool.
+- `sql.Out` routine parameters need no helper: `db.Raw("CALL p(?, ?)", in, sql.Out{Dest: &out})`.
+- Handles must not outlive the call or transaction that owns them.
+
+Compile-checked examples for all four live in [example_test.go](example_test.go); [docs/design.md](docs/design.md)
+§11 states the contract.
 
 ## Documentation
 

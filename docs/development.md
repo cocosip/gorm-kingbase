@@ -3,8 +3,8 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 34 / 38 completed, 0 in progress, 4 not started, 0 blocked. Next: G56 (extension
-bridge `WithConn`).**
+**Current progress: 37 / 38 completed, 0 in progress, 1 not started, 0 blocked. Next: G05 (license
+file), which needs the owner's decision.**
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
@@ -50,7 +50,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | M0 | Repository skeleton: module, docs, CI/CD, lint, gitignore | §3, §13 | ◐ |
 | M1 | **Fully usable `pg` mode** (first usable release) | §4–§10 | ✅ |
 | M2 | Usable `oracle` and `mysql` modes | §2, §6, §7, §8, §9 | ✅ |
-| M3 | `sqlserver` mode, matrix runner, compatibility matrix, extension docs | §2, §6.6, §11, §12 | ◐ |
+| M3 | `sqlserver` mode, matrix runner, compatibility matrix, extension docs | §2, §6.6, §11, §12 | ✅ |
 
 ---
 
@@ -95,7 +95,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | --- | --- | --- | --- | --- | --- |
 | G21 | Offline test suite | Unit + SQL snapshots for G10–G20 using a real offline configuration (external `Conn`, concrete `Mode`, `SkipInitializeWithVersion`) and a recording pool; failure paths through `gorm.Open`; no live database required | G10–G20 | `go test ./... -count=1` passes offline; no test requires a DSN | ✅ |
 | G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, generated keys (single and batch), upsert, pagination, locking, savepoints, AutoMigrate and incremental DDL, type round-trips including the uint64 boundary and NUL bytes in `bytea`, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | **Live 2026-12-02: KingbaseES V009R001C010, `server_version` 12.1, `mode=pg`, `ModeVerified=true`, go-kingbase v0.1.1 — 9 pass, 0 fail, 0 skip.** Missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ✅ |
-| G23 | Usage documentation | README: DSN/`sslmode` default, mode selection and precedence, one mode per DB, quoting case behavior, time column semantics, `uint64`/decimal scanning, `WithoutReturning` limits, extension pointers | G21, G22 | Review passes; every claim backed by a passing test or acceptance record | ☐ |
+| G23 | Usage documentation | README: DSN/`sslmode` default, mode selection and precedence, one mode per DB, quoting case behavior, time column semantics, `uint64`/decimal scanning, `WithoutReturning` limits, extension pointers | G21, G22 | Review passes; every claim backed by a passing test or acceptance record | ✅ |
 
 ---
 
@@ -127,8 +127,8 @@ Live acceptance changed four planned decisions, each because the server contradi
 | G53 | `sqlserver` integration tests | `KINGBASE_SQLSERVER_DSN`: the shared case list; functions named `TestSQLServer…` | G50, G51, G52 | **Live 2026-12-02: 9 pass, 0 fail, 0 skip, `mode=sqlserver`, `ModeVerified=true`** | ✅ |
 | G54 | Cross-mode matrix runner | `cmd/gorm-kbtest`: one binary, shared case list, per-mode DSNs, JSON report with pass/fail/skip counts; a missing DSN marks cases skipped and any failure exits non-zero | G22, G38, G39, G53 | **Live 2026-12-02: `go run ./cmd/gorm-kbtest` — four modes, 11 cases each, pass=44 fail=0 skip=0, report written to `gorm-kbtest-report.json`** | ✅ |
 | G55 | Compatibility matrix | `docs/compatibility.md`: feature × mode × KingbaseES/GORM/driver version × validation status, including upsert and `RETURNING` limits | G38, G39, G53 | Review passes; no `verify` cell left in design.md §2.2 | ✅ |
-| G56 | Extension bridge | `options.go` `WithConn[T]`: reuse the current `*sql.Conn`, borrow from plain pools, reject transaction contexts; examples for COPY, cursors, listeners, `sql.Out` | G13 | Unit tests: borrow/return, reuse, transaction rejection, cancellation; examples compile | ☐ |
-| G57 | Extension documentation | README/docs: COPY, cursor, listener, routine OUT, per-connection metadata, transaction boundaries | G56 | Review passes; examples compile and match driver signatures | ☐ |
+| G56 | Extension bridge | `options.go` `WithConn[T]`: reuse the current `*sql.Conn`, borrow from plain pools, unwrap a prepared-statement pool, reject transaction contexts; examples for COPY, cursors, listeners, `sql.Out` | G13 | Unit tests: borrow, reuse, transaction rejection, cancellation, error propagation, prepared-statement unwrap, unsupported pool; examples compile | ✅ |
+| G57 | Extension documentation | README/docs: COPY IN/OUT, cursor, listener, routine OUT, per-connection metadata, transaction boundaries | G56 | Review passes; examples compile and match driver signatures (`CopyIn` on `Tx.Prepare`, `NewCursor(*sql.Tx)`, `NewListener(ctx, cfg, channels…)`, `sql.Out` through `Raw`) | ✅ |
 
 ---
 
@@ -151,7 +151,11 @@ Live acceptance changed four planned decisions, each because the server contradi
 | Savepoints | ✅ | ✅ | ✅ | ✅ | G13 |
 | AutoMigrate | ✅ | ✅ | ✅ | ✅ | G18, G36, G37, G52 |
 | Error translation | ✅ | ✅ | ✅ | ✅ | G19 |
-| Extension bridge (COPY/cursor/listener) | ☐ | ☐ | ☐ | ☐ | G56 |
+| Extension bridge (COPY/cursor/listener) | ✅ | ✅ | ✅ | ✅ | G56 |
+
+The extension bridge is mode-independent: its pool handling is verified offline with a real `*sql.DB`,
+`*sql.Conn` and `*sql.Tx` from a fake driver, and the driver features it exposes are verified by
+go-kingbase's own acceptance runs.
 
 ---
 
