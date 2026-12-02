@@ -21,3 +21,16 @@ func TestSQLServerIndexDDL(t *testing.T)         { runIndexDDL(t, "KINGBASE_SQLS
 func TestSQLServerLegacyTimeColumn(t *testing.T) { runLegacyTimeColumn(t, "KINGBASE_SQLSERVER_DSN") }
 func TestSQLServerAssociations(t *testing.T)     { runAssociations(t, "KINGBASE_SQLSERVER_DSN") }
 func TestSQLServerMigratorDDL(t *testing.T)      { runMigratorDDL(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerTransaction(t *testing.T)      { runTransaction(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerPrepareStmt(t *testing.T)      { runPrepareStmt(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerWithoutReturning(t *testing.T) { runWithoutReturning(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerAssociationsExtended(t *testing.T) {
+	runAssociationsExtended(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerTypeBoundaries(t *testing.T)   { runTypeBoundaries(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerNamingAndOptions(t *testing.T) { runNamingAndOptions(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerQuerySurface(t *testing.T)     { runQuerySurface(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerLockingModes(t *testing.T)     { runLockingModes(t, "KINGBASE_SQLSERVER_DSN") }
+func TestSQLServerMigrationConflicts(t *testing.T) {
+	runMigrationConflicts(t, "KINGBASE_SQLSERVER_DSN")
+}

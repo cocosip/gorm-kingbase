@@ -14,8 +14,17 @@ func TestOracleTypes(t *testing.T)                { runTypes(t, "KINGBASE_ORACLE
 func TestOracleAutoMigrateIncremental(t *testing.T) {
 	runAutoMigrateIncremental(t, "KINGBASE_ORACLE_DSN")
 }
-func TestOracleConcurrentWrites(t *testing.T) { runConcurrentWrites(t, "KINGBASE_ORACLE_DSN") }
-func TestOracleIndexDDL(t *testing.T)         { runIndexDDL(t, "KINGBASE_ORACLE_DSN") }
-func TestOracleLegacyTimeColumn(t *testing.T) { runLegacyTimeColumn(t, "KINGBASE_ORACLE_DSN") }
-func TestOracleAssociations(t *testing.T)     { runAssociations(t, "KINGBASE_ORACLE_DSN") }
-func TestOracleMigratorDDL(t *testing.T)      { runMigratorDDL(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleConcurrentWrites(t *testing.T)     { runConcurrentWrites(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleIndexDDL(t *testing.T)             { runIndexDDL(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleLegacyTimeColumn(t *testing.T)     { runLegacyTimeColumn(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleAssociations(t *testing.T)         { runAssociations(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleMigratorDDL(t *testing.T)          { runMigratorDDL(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleTransaction(t *testing.T)          { runTransaction(t, "KINGBASE_ORACLE_DSN") }
+func TestOraclePrepareStmt(t *testing.T)          { runPrepareStmt(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleWithoutReturning(t *testing.T)     { runWithoutReturning(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleAssociationsExtended(t *testing.T) { runAssociationsExtended(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleTypeBoundaries(t *testing.T)       { runTypeBoundaries(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleNamingAndOptions(t *testing.T)     { runNamingAndOptions(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleQuerySurface(t *testing.T)         { runQuerySurface(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleLockingModes(t *testing.T)         { runLockingModes(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleMigrationConflicts(t *testing.T)   { runMigrationConflicts(t, "KINGBASE_ORACLE_DSN") }

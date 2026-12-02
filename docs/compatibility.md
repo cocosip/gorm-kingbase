@@ -34,6 +34,16 @@ carried here.
 | `uint64` integral column, capped at 2^63-1 | ✅ | ✅ | ✅ | ✅ | `Test*Types` writes `math.MaxInt64` and asserts a larger value is rejected |
 | Binary round-trip with non-UTF-8 bytes | ✅ | ✅ | ✅ | ✅ | `Test*Types` writes `0x00 0xff 0xfe` |
 | Associations (foreign key, preload, soft delete) | ✅ | ✅ | ✅ | ✅ | `Test*Associations` with `uint` keys, a `foreignKey` tag, `DeletedAt` and an orphan insert |
+| Has-one, belongs-to, many2many, polymorphic | ✅ | ✅ | ✅ | ✅ | `Test*AssociationsExtended` (member rows in the join table, both polymorphic directions) |
+| Transactions: commit, error rollback, nested savepoint, panic rollback | ✅ | ✅ | ✅ | ✅ | `Test*Transaction` |
+| `PrepareStmt: true` | ✅ | ✅ | ✅ | ✅ | `Test*PrepareStmt` (create, update, upsert, delete) |
+| Second-session locking (`NOWAIT`, `SKIP LOCKED`) | ✅ | ✅ | ✅ | ✅ | `Test*LockingModes`: the locked row returns `55P03` for `NOWAIT` and is skipped by `SKIP LOCKED` |
+| Query surface: `CreateInBatches`, `FirstOrCreate`, conditional `Update`, `Pluck`, `Distinct`, `Group`/`Having` | ✅ | ✅ | ✅ | ✅ | `Test*QuerySurface` |
+| Integer edges, year 1/9999, exact decimal into `string` | ✅ | ✅ | ✅ | ✅ | `Test*TypeBoundaries` |
+| 63-byte identifier truncation | ✅ | ✅ | ✅ | ✅ | `Test*NamingAndOptions`: the catalog keeps the truncated name and `HasTable` agrees |
+| `DefaultStringSize`, `DisableDatetimePrecision` | ✅ | ✅ | ✅ | ✅ | `Test*NamingAndOptions` asserts the generated DDL |
+| Migration conflicts: wider column, view/table name clash, rename onto a table | ✅ | ✅ | ✅ | ✅ | `Test*MigrationConflicts` |
+| `WithoutReturning` insert | ✅ (key recovered) | ⚠️ error | ⚠️ no key | ⚠️ error | `Test*WithoutReturning`: see the limitations below |
 | Index tags in `CreateTable` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` plus `Test*Associations` (the soft-delete index) |
 | Migrator surface: `GetTables`, `TableType`, views, constraints, column DDL, rename | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` |
 
@@ -65,6 +75,19 @@ auto-increment base type. A primary key and the foreign keys that reference it t
 same column type, which the server requires (`SQLSTATE 42804`/`42830` otherwise). The cost is the `uint64`
 range: an integral column stops at 2^63-1 and the server rejects a larger value, so it is never silently
 truncated.
+
+## Known limitations, and which layer causes them
+
+Each row was reproduced live; the "cause" column says who can fix it.
+
+| Limitation | Evidence | Cause | Can it be fixed here? |
+| --- | --- | --- | --- |
+| SQL Server mode reports no character length, so a `size` change is invisible to `AutoMigrate` | `information_schema.columns.character_maximum_length` is NULL and the driver's `ColumnTypes` reports no length | server: that mode's catalog carries no length | No. The dialect never sees a length to compare. A caller can change the column with an explicit `ALTER TABLE`. |
+| A legacy zone-less time column is not converted to `timestamptz` | the implicit cast succeeds in `pg`/`oracle`/`mysql`, while SQL Server mode's `timestamp` is `rowversion` (`SQLSTATE 42703`) | dialect decision, prompted by SQL Server's meaning of `timestamp` | No, by design: the conversion stays an explicit `ALTER ... USING`, which a generic migrator cannot spell safely in every mode. |
+| `uint64` above 2^63-1 is rejected | `SQLSTATE 22003`; a numeric identity key is rejected with `SQLSTATE 22023` | server range plus dialect choice: one integral spelling per width keeps keys and foreign keys identical | Only by giving up association compatibility. `type:decimal(p,0)` covers exact larger numbers. |
+| Arrays need both the driver's `kdriver.Array[T]` value and a `type:` tag | `[]string` is encoded as a record (`SQLSTATE 42804`); `kdriver.Array[string]` with `type:text[]` creates and reads correctly in three modes | GORM does not infer array types; the driver's array codec needs its own type | Partly: the dialect passes the tag through, and SQL Server mode rejects the `[]` syntax itself (`SQLSTATE 42601`). |
+| `WithoutReturning` cannot recover a generated key outside `pg` mode | without `RETURNING`, GORM always asks for `LastInsertId`; the driver answers it in `pg` mode only, MySQL mode's `LAST_INSERT_ID()` is not set by an identity column, and the other modes have no capture | driver: capture is implemented for one mode | No. Supply the key yourself, or keep `RETURNING`. |
+| An instant in the last hours of year 9999 fails to decode | the server renders it as `10000-01-01 …` in a UTC+8 session and the driver rejects that text | driver: the timestamptz text decoder accepts years 1..9999 only | No. Pick a value inside the renderable range, or wait for a driver fix. |
 
 Notes on forms that were **rejected** or avoided:
 

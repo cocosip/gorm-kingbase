@@ -29,7 +29,7 @@ and acceptance status.
 | Errors | `*kingbase.Error` with SQLSTATE in `Code` plus `Message`, `Detail`, `Hint`, `ConstraintName`, …; `*kingbase.UncertainError` marks "may have executed" | `Translate` maps by SQLSTATE and must not retry uncertain failures (§9) |
 | Generated IDs | `LastInsertId` is an opt-in, single-row, single generated integral column capture (`get_last_insert_id`); otherwise it returns a typed unavailable/overflow error, never `0` | Create must use `RETURNING`, not `LastInsertId` (§6.5) |
 | Type catalog | Read from the server at connect; no built-in OID table; mode-specific type families exist (`tinyint` … `nvarchar`, `datetime`, `money`, `uint4`, `uint8`); unknown types stay `string`/`[]byte` | `DataTypeOf` must only emit type names the target mode accepts, and explicit `type:` tags always pass through (§7) |
-| Values | Standard scalars map to `int64`, `float64`, `bool`, `string`, `[]byte`, `time.Time`; `numeric`/`money` stay exact decimal **text**; arrays use `kingbase.Array[T]`; date/timestamp use `time.Time` for years 1..9999 | Model scanning works for ordinary GORM fields; decimal fields scanned into `float64`/`string` are supported by `database/sql` conversion, but exact decimals should use `string` or a caller scanner |
+| Values | Standard scalars map to `int64`, `float64`, `bool`, `string`, `[]byte`, `time.Time`; `numeric`/`money` stay exact decimal **text**; arrays use the driver's `kdriver.Array[T]` with an explicit `type:` tag; date/timestamp use `time.Time` for years 1..9999 as the session renders them | Model scanning works for ordinary GORM fields; decimal fields scanned into `float64`/`string` are supported by `database/sql` conversion, but exact decimals should use `string` or a caller scanner |
 | Extensions | `CopyIn`/`CopyInBinary`/`CopyOut`, `NewCursor(tx, name)`, `NewListener`, `sql.Out` routine arguments (PG/Oracle/MySQL), `QuoteIdentifier`, `VarChar` wrappers, `ConnectionMetadata` | Exposed through `options.go` helpers instead of being hidden behind the `Dialector` interface (§11) |
 | Transport security | `sslmode` defaults to `require`; there is never a TLS→plaintext downgrade | Documentation and examples must pass `sslmode` explicitly |
 
@@ -260,7 +260,9 @@ GORM v1.31.2 closes the pool obtained from `db.DB()` when `Dialector.Initialize`
 ### 6.1 Identifiers (`QuoteTo`)
 
 One implementation for all modes: wrap in `"`, double any embedded `"`, and pass through dotted segments
-individually. A segment that is already quoted (`"x"`, `` `x` ``, `[x]`) is preserved rather than
+individually. A segment that is already quoted (`"x"`, `` `x` ``, `[x]`) is preserved only when it is
+well formed; otherwise it is escaped like any other name, so the output always balances. Each segment is
+truncated to the server's 63 bytes here, which is the single place identifiers are written.
 double-quoted, because the driver's lexer accepts all three forms. Identifiers are **never** uppercased:
 GORM's `NamingStrategy` produces lowercase snake_case, and consistent quoting makes the name exact in
 every mode, including Oracle mode's uppercase folding for unquoted names. This deliberately differs from
@@ -417,7 +419,8 @@ PostgreSQL-compatible — which is most of it:
 
 | Kept from the generic migrator | Why it already fits |
 | --- | --- |
-| `HasTable`, `HasColumn`, `HasConstraint` | `information_schema.tables`/`columns`/`table_constraints` queries |
+| `HasTable`, `HasIndex`, `DropIndex`, `RenameIndex` | Owned here: the table name is truncated to the server's 63 bytes before the catalog query, and indexes come from `pg_indexes`/`pg_index` because the generic MySQL forms do not fit |
+| `HasColumn`, `HasConstraint` | `information_schema.columns`/`table_constraints` queries |
 | `GetTables` | `information_schema.tables` filtered by the current schema |
 | `ColumnTypes` | `SELECT * … LIMIT 1` plus driver column metadata (the driver reports real type names, lengths and nullability) |
 | `CreateTable`, `AddColumn`, `AlterColumn`, `RenameColumn`, `DropColumn` | `ALTER TABLE` forms are standard SQL |
@@ -530,15 +533,19 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    branches.
 3. **Integration tests**, build tag `integration`, one DSN per mode from the environment:
    `KINGBASE_PG_DSN`, `KINGBASE_ORACLE_DSN`, `KINGBASE_MYSQL_DSN`, `KINGBASE_SQLSERVER_DSN`.
-   Coverage: CRUD, associations, transactions/savepoints, AutoMigrate and incremental DDL, index DDL
-   (`HasIndex`, `GetIndexes`, `RenameIndex`, `DropIndex`), the zone-less-time guard, generated-key
-   population (single and batch), upsert per mode, pagination, locking, type round-trips, and error
+   Coverage: CRUD, every association kind, transactions/savepoints, AutoMigrate and incremental DDL,
+   index DDL (`HasIndex`, `GetIndexes`, `RenameIndex`, `DropIndex`), the zone-less-time guard,
+   generated-key population (single and batch), upsert per mode, pagination, two-session locking
+   (`NOWAIT`/`SKIP LOCKED`), prepared statements, `WithoutReturning`, the query surface, type and
+   calendar boundaries, identifier truncation, sizing options, migration conflicts and error
    translation. A missing DSN is a **skip**, never a pass. Test functions are named `TestPg…`,
    `TestOracle…`, `TestMySQL…`, `TestSQLServer…` so the documented `-run` filters select them; a filter
    that matches no test reports success with nothing run and is never acceptance.
 4. **Cross-mode matrix runner** (`cmd/gorm-kbtest`, G54): one binary that runs the same case list against
   every configured mode and writes a JSON report with pass/fail/skip counts, so mode
    parity is measurable instead of asserted.
+5. **Benchmarks and fuzz targets** (`bench_test.go`): `QuoteTo` and `DataTypeOf` benchmarks, and fuzz
+   targets that keep quoting and the logged-SQL formatter total and deterministic.
 
 ---
 
@@ -609,6 +616,8 @@ remaining M3 items.
 | R14 | Driver column metadata reports internal type names and byte widths, which GORM's migrator misreads | `Migrator.MigrateColumn` normalizes the view per mode (§8); `Test*AutoMigrateIncremental` re-runs `AutoMigrate` against a live database and asserts that no `ALTER TABLE` is issued |
 | R15 | Zone-less time columns shift the instant, and SQL Server's `datetime` rejects the driver's offset text | Every mode defaults to `timestamptz(p)`; a zone-less column needs an explicit `type:` tag and caller-managed zones |
 | R16 | SQL Server mode reports no character length, so AutoMigrate cannot detect a string-size change there | Documented in compatibility.md; a size change needs an explicit migration in that mode |
+| R17 | The driver captures `LastInsertId` only in `pg` mode, so `WithoutReturning` cannot recover a generated key elsewhere | Documented: supply the key, or keep `RETURNING`. Handed back to go-kingbase |
+| R18 | The driver's timestamptz decoder rejects the year 10000 text a UTC+8 session renders for an instant at the end of 9999 | Documented; the boundary test uses the last full year. Handed back to go-kingbase |
 
 ---
 

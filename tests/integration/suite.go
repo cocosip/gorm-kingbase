@@ -21,6 +21,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
+	"gorm.io/gorm/schema"
 
 	kdriver "github.com/cocosip/go-kingbase"
 
@@ -39,8 +40,7 @@ type kbUser struct {
 	Score  float64
 	Active bool
 	Blob   []byte
-	// Count is a plain uint64: a non-identity column keeps the full unsigned
-	// range through an exact 20-digit numeric.
+	// Count is a plain uint64: integral like the key, so it stops at 2^63-1.
 	Count     uint64
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -845,4 +845,779 @@ func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want in
 		return
 	}
 	t.Fatalf("column %s missing", column)
+}
+
+// openConfig opens a second pool with dialector options and a GORM config, and
+// closes it when the test ends.
+func openConfig(t *testing.T, env string, configure func(*kingbase.Config), gormConfig gorm.Config) *gorm.DB {
+	t.Helper()
+
+	dsn := os.Getenv(env)
+	if dsn == "" {
+		t.Skipf("%s is not set; live acceptance requires a real deployment", env)
+	}
+
+	cfg := kingbase.Config{DSN: dsn}
+	if configure != nil {
+		configure(&cfg)
+	}
+	gormConfig.TranslateError = true
+	if gormConfig.Logger == nil {
+		gormConfig.Logger = logger.Discard
+	}
+
+	db, err := gorm.Open(kingbase.New(cfg), &gormConfig)
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	return db
+}
+
+func countRows(t *testing.T, db *gorm.DB, table string, query string, args ...any) int64 {
+	t.Helper()
+
+	var count int64
+	if err := db.Table(table).Where(query, args...).Count(&count).Error; err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return count
+}
+
+const transactionTable = "kb_it_transactions"
+
+type kbTransaction struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string
+}
+
+func (kbTransaction) TableName() string { return transactionTable }
+
+// runTransaction covers commit, rollback on error, a nested transaction that
+// rolls back to its savepoint, and a panic that must not leave the row behind.
+func runTransaction(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() { _ = db.Migrator().DropTable(transactionTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.Migrator().CreateTable(&kbTransaction{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return tx.Create(&kbTransaction{Name: "commit"}).Error
+	}); err != nil {
+		t.Fatalf("commit transaction: %v", err)
+	}
+	if got := countRows(t, db, transactionTable, "name = ?", "commit"); got != 1 {
+		t.Fatalf("committed rows = %d, want 1", got)
+	}
+
+	rolledBack := errors.New("rollback")
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&kbTransaction{Name: "rollback"}).Error; err != nil {
+			return err
+		}
+		return rolledBack
+	}); !errors.Is(err, rolledBack) {
+		t.Fatalf("rollback transaction error = %v, want the returned error", err)
+	}
+	if got := countRows(t, db, transactionTable, "name = ?", "rollback"); got != 0 {
+		t.Fatalf("rolled-back rows = %d, want 0", got)
+	}
+
+	innerErr := errors.New("inner")
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&kbTransaction{Name: "outer"}).Error; err != nil {
+			return err
+		}
+		if err := tx.Transaction(func(inner *gorm.DB) error {
+			if err := inner.Create(&kbTransaction{Name: "inner"}).Error; err != nil {
+				return err
+			}
+			return innerErr
+		}); !errors.Is(err, innerErr) {
+			return fmt.Errorf("nested error = %v, want the inner error", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("outer transaction: %v", err)
+	}
+	if got := countRows(t, db, transactionTable, "name = ?", "outer"); got != 1 {
+		t.Fatalf("outer rows = %d, want 1", got)
+	}
+	if got := countRows(t, db, transactionTable, "name = ?", "inner"); got != 0 {
+		t.Fatalf("inner rows = %d after its savepoint rolled back, want 0", got)
+	}
+
+	func() {
+		defer func() { _ = recover() }()
+		_ = db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(&kbTransaction{Name: "panic"}).Error; err != nil {
+				return err
+			}
+			panic("boom")
+		})
+	}()
+	if got := countRows(t, db, transactionTable, "name = ?", "panic"); got != 0 {
+		t.Fatalf("panic rows = %d, want 0", got)
+	}
+}
+
+const preparedTable = "kb_it_prepared"
+
+type kbPrepared struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string
+	Score int
+}
+
+func (kbPrepared) TableName() string { return preparedTable }
+
+// runPrepareStmt pins the production configuration that caches statements.
+func runPrepareStmt(t *testing.T, env string) {
+	t.Helper()
+	db := openConfig(t, env, nil, gorm.Config{PrepareStmt: true})
+
+	drop := func() { _ = db.Migrator().DropTable(preparedTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbPrepared{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	row := &kbPrepared{Name: "prepared", Score: 1}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if row.ID == 0 {
+		t.Fatal("Create with PrepareStmt did not populate the key")
+	}
+	if err := db.Model(row).Update("score", 2).Error; err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	var loaded kbPrepared
+	if err := db.First(&loaded, row.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if loaded.Score != 2 {
+		t.Fatalf("Score = %d, want 2", loaded.Score)
+	}
+	if err := db.Clauses(clause.OnConflict{UpdateAll: true}).
+		Create(&kbPrepared{ID: row.ID, Name: "prepared", Score: 3}).Error; err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := db.Delete(row).Error; err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got := countRows(t, db, preparedTable, "1 = 1"); got != 0 {
+		t.Fatalf("rows after delete = %d, want 0", got)
+	}
+}
+
+const noReturningTable = "kb_it_noreturning"
+
+type kbNoReturning struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string
+}
+
+func (kbNoReturning) TableName() string { return noReturningTable }
+
+// runWithoutReturning pins what a proxy that rejects RETURNING can rely on: the
+// insert omits RETURNING, an explicit key always works, and a generated key is
+// only recovered where the driver's capture supports it (pg mode). Without the
+// capture GORM reports the missing key and rolls the create back.
+func runWithoutReturning(t *testing.T, env string) {
+	t.Helper()
+
+	if env == "" {
+		t.Skip("KINGBASE DSN is not set; live acceptance requires a real deployment")
+	}
+	driverCfg, err := kdriver.ParseConfig(os.Getenv(env))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	driverCfg.GetLastInsertID = true
+
+	recorder := &sqlRecorder{}
+	db := openConfig(t, env, func(cfg *kingbase.Config) {
+		cfg.DSN = ""
+		cfg.DriverConfig = driverCfg
+		cfg.WithoutReturning = true
+	}, gorm.Config{Logger: recorder})
+
+	drop := func() { _ = db.Migrator().DropTable(noReturningTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbNoReturning{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	// pg and MySQL modes recover a key without RETURNING; Oracle and SQL Server
+	// modes have no capture path at all, so even an explicit key fails here. The
+	// dialect cannot fix that: GORM always asks for LastInsertId when RETURNING is
+	// absent, and only the driver can answer it.
+	explicit := &kbNoReturning{ID: 7, Name: "explicit"}
+	explicitErr := db.Create(explicit).Error
+	switch modeOf(db) {
+	case kdriver.ModePG, kdriver.ModeMySQL:
+		if explicitErr != nil {
+			t.Fatalf("Create with an explicit key: %v", explicitErr)
+		}
+		var loaded kbNoReturning
+		if err := db.First(&loaded, 7).Error; err != nil {
+			t.Fatalf("First after an explicit-key insert: %v", err)
+		}
+	default:
+		if explicitErr == nil || !strings.Contains(explicitErr.Error(), "LastInsertId is unavailable") {
+			t.Fatalf("Create without RETURNING error = %v, want the driver's missing-key error", explicitErr)
+		}
+	}
+	for _, stmt := range recorder.stmts {
+		if strings.Contains(strings.ToUpper(stmt), " RETURNING ") {
+			t.Fatalf("statement %q uses RETURNING while WithoutReturning is set", stmt)
+		}
+	}
+
+	generated := &kbNoReturning{Name: "captured"}
+	captureErr := db.Create(generated).Error
+	switch modeOf(db) {
+	case kdriver.ModePG:
+		// The driver reads the key back on the same connection.
+		if captureErr != nil || generated.ID == 0 {
+			t.Fatalf("pg-mode capture error = %v, key = %d", captureErr, generated.ID)
+		}
+	default:
+		// Oracle and SQL Server modes have no capture, and MySQL mode's
+		// LAST_INSERT_ID is not set by an identity column: the key stays unset
+		// rather than being guessed.
+		if captureErr == nil && generated.ID != 0 {
+			t.Fatalf("mode %s reported key %d, want no key without RETURNING", modeOf(db), generated.ID)
+		}
+	}
+
+	// Without the capture no key can be read, so GORM fails the create and its
+	// default transaction rolls the insert back.
+	plain := openConfig(t, env, func(cfg *kingbase.Config) {
+		cfg.WithoutReturning = true
+	}, gorm.Config{})
+	uncaptured := &kbNoReturning{Name: "uncaptured"}
+	createErr := plain.Create(uncaptured).Error
+	if createErr == nil || !strings.Contains(createErr.Error(), "LastInsertId is unavailable") {
+		t.Fatalf("Create without capture error = %v, want the LastInsertId error", createErr)
+	}
+	if got := countRows(t, plain, noReturningTable, "name = ?", "uncaptured"); got != 0 {
+		t.Fatalf("rows = %d, want the failed create rolled back", got)
+	}
+}
+
+const (
+	extUserTable    = "kb_it_ext_users"
+	extProfileTable = "kb_it_ext_profiles"
+	extTeamTable    = "kb_it_ext_teams"
+	extJoinTable    = "kb_it_ext_team_members"
+	extAssetTable   = "kb_it_ext_assets"
+)
+
+type kbExtProfile struct {
+	ID     uint `gorm:"primaryKey"`
+	UserID uint
+	Bio    string
+}
+
+func (kbExtProfile) TableName() string { return extProfileTable }
+
+type kbExtAsset struct {
+	ID        uint `gorm:"primaryKey"`
+	URL       string
+	OwnerID   uint
+	OwnerType string
+}
+
+func (kbExtAsset) TableName() string { return extAssetTable }
+
+type kbExtTeam struct {
+	ID      uint `gorm:"primaryKey"`
+	Name    string
+	Members []kbExtUser `gorm:"many2many:kb_it_ext_team_members"`
+}
+
+func (kbExtTeam) TableName() string { return extTeamTable }
+
+type kbExtUser struct {
+	ID      uint `gorm:"primaryKey"`
+	Name    string
+	Profile kbExtProfile `gorm:"foreignKey:UserID"`
+	TeamID  *uint
+	Team    *kbExtTeam `gorm:"foreignKey:TeamID;references:ID"`
+	// Distinct polymorphic values keep the has-one and has-many apart: both write
+	// the owner id and type, so the type is what identifies the relation.
+	Avatar *kbExtAsset  `gorm:"polymorphic:Owner;polymorphicValue:avatar"`
+	Posts  []kbExtAsset `gorm:"polymorphic:Owner;polymorphicValue:post"`
+}
+
+func (kbExtUser) TableName() string { return extUserTable }
+
+// runAssociationsExtended covers has-one, belongs-to, many2many and both
+// polymorphic directions, which the has-many case does not reach.
+func runAssociationsExtended(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() {
+		_ = db.Migrator().DropTable(extTeamTable, extUserTable, extProfileTable, extAssetTable, extJoinTable)
+	}
+	drop()
+	t.Cleanup(drop)
+
+	if err := db.AutoMigrate(&kbExtUser{}, &kbExtProfile{}, &kbExtTeam{}, &kbExtAsset{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &kbExtUser{
+		Name:    "assoc",
+		Profile: kbExtProfile{Bio: "bio"},
+		Posts:   []kbExtAsset{{URL: "post"}},
+		Avatar:  &kbExtAsset{URL: "avatar"},
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create with associations: %v", err)
+	}
+
+	var loaded kbExtUser
+	if err := db.Preload("Profile").Preload("Posts").Preload("Avatar").
+		Where("name = ?", "assoc").First(&loaded).Error; err != nil {
+		t.Fatalf("preload: %v", err)
+	}
+	if loaded.Profile.Bio != "bio" {
+		t.Fatalf("has-one bio = %q, want bio", loaded.Profile.Bio)
+	}
+	if len(loaded.Posts) != 1 {
+		t.Fatalf("polymorphic has-many posts = %d, want 1", len(loaded.Posts))
+	}
+	if loaded.Avatar == nil || loaded.Avatar.URL != "avatar" {
+		t.Fatalf("polymorphic has-one avatar = %+v, want the avatar", loaded.Avatar)
+	}
+
+	team := &kbExtTeam{Name: "team", Members: []kbExtUser{{Name: "m1"}, {Name: "m2"}}}
+	if err := db.Create(team).Error; err != nil {
+		t.Fatalf("create many2many: %v", err)
+	}
+	var teamLoaded kbExtTeam
+	if err := db.Preload("Members").First(&teamLoaded, team.ID).Error; err != nil {
+		t.Fatalf("preload many2many: %v", err)
+	}
+	if len(teamLoaded.Members) != 2 {
+		t.Fatalf("members = %d, want 2", len(teamLoaded.Members))
+	}
+	if got := countRows(t, db, extJoinTable, "1 = 1"); got != 2 {
+		t.Fatalf("join rows = %d, want 2", got)
+	}
+
+	owner := &kbExtTeam{Name: "owner"}
+	if err := db.Create(owner).Error; err != nil {
+		t.Fatalf("create belongs-to target: %v", err)
+	}
+	member := &kbExtUser{Name: "member", TeamID: &owner.ID}
+	if err := db.Create(member).Error; err != nil {
+		t.Fatalf("create belongs-to: %v", err)
+	}
+	var memberLoaded kbExtUser
+	if err := db.Preload("Team").First(&memberLoaded, member.ID).Error; err != nil {
+		t.Fatalf("preload belongs-to: %v", err)
+	}
+	if memberLoaded.Team == nil || memberLoaded.Team.Name != "owner" {
+		t.Fatalf("belongs-to team = %+v, want the owner", memberLoaded.Team)
+	}
+}
+
+const boundaryTable = "kb_it_boundary"
+
+type kbBoundary struct {
+	ID     uint64 `gorm:"primaryKey"`
+	I8     int8
+	U8     uint8
+	I16    int16
+	U16    uint16
+	I32    int32
+	U32    uint32
+	Early  time.Time
+	Late   time.Time
+	Amount string `gorm:"type:decimal(30,10)"`
+}
+
+func (kbBoundary) TableName() string { return boundaryTable }
+
+// runTypeBoundaries pins the integer edges, the earliest calendar year, the last
+// full year and an exact decimal scanned into a string. The final hours of year
+// 9999 are out of reach in a UTC+8 session: the server renders the instant as
+// year 10000 and the driver refuses to decode it.
+func runTypeBoundaries(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() { _ = db.Migrator().DropTable(boundaryTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbBoundary{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	const amount = "12345678901234567890.1234567890"
+	boundary := &kbBoundary{
+		I8:     math.MinInt8,
+		U8:     math.MaxUint8,
+		I16:    math.MinInt16,
+		U16:    math.MaxUint16,
+		I32:    math.MinInt32,
+		U32:    math.MaxUint32,
+		Early:  time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		Late:   time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC),
+		Amount: amount,
+	}
+	if err := db.Create(boundary).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	var loaded kbBoundary
+	if err := db.First(&loaded, boundary.ID).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	if loaded.I8 != boundary.I8 || loaded.U8 != boundary.U8 ||
+		loaded.I16 != boundary.I16 || loaded.U16 != boundary.U16 ||
+		loaded.I32 != boundary.I32 || loaded.U32 != boundary.U32 {
+		t.Fatalf("integers round-tripped as %+v, want %+v", loaded, boundary)
+	}
+	if !loaded.Early.Equal(boundary.Early) {
+		t.Fatalf("Early = %s, want %s", loaded.Early, boundary.Early)
+	}
+	if !loaded.Late.Equal(boundary.Late) {
+		t.Fatalf("Late = %s, want %s", loaded.Late, boundary.Late)
+	}
+	if loaded.Amount != amount {
+		t.Fatalf("Amount = %q, want %q", loaded.Amount, amount)
+	}
+}
+
+// kbLongName names its table with more than the 63 bytes the server keeps, so the
+// dialect's truncation must match the server's.
+type kbLongName struct {
+	ID uint64 `gorm:"primaryKey"`
+}
+
+func (kbLongName) TableName() string {
+	return "kb_it_" + strings.Repeat("namingident", 6)
+}
+
+type kbPrefixed struct {
+	ID uint64 `gorm:"primaryKey"`
+}
+
+type kbDefaults struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string
+	At   time.Time
+}
+
+func (kbDefaults) TableName() string { return "kb_it_defaults" }
+
+// runNamingAndOptions pins identifier truncation, a custom naming strategy and the
+// two sizing options: DefaultStringSize and DisableDatetimePrecision.
+func runNamingAndOptions(t *testing.T, env string) {
+	t.Helper()
+
+	naming := openConfig(t, env, nil, gorm.Config{
+		NamingStrategy: schema.NamingStrategy{SingularTable: true, TablePrefix: "kb_it_prefix_"},
+	})
+
+	drop := func() {
+		_ = naming.Migrator().DropTable(&kbLongName{}, &kbPrefixed{}, "kb_it_defaults")
+	}
+	drop()
+	t.Cleanup(drop)
+
+	if err := naming.AutoMigrate(&kbLongName{}); err != nil {
+		t.Fatalf("AutoMigrate a long table name: %v", err)
+	}
+	if !naming.Migrator().HasTable(&kbLongName{}) {
+		t.Fatal("HasTable = false for a table named with more than 63 bytes")
+	}
+	tables, err := naming.Migrator().GetTables()
+	if err != nil {
+		t.Fatalf("GetTables: %v", err)
+	}
+	truncated := ""
+	for _, table := range tables {
+		if strings.HasPrefix(table, "kb_it_namingident") {
+			truncated = table
+			break
+		}
+	}
+	if len(truncated) != 63 {
+		t.Fatalf("stored identifier %q has %d bytes, want the server's 63", truncated, len(truncated))
+	}
+
+	if err := naming.AutoMigrate(&kbPrefixed{}); err != nil {
+		t.Fatalf("AutoMigrate with a custom naming strategy: %v", err)
+	}
+	if !naming.Migrator().HasTable("kb_it_prefix_kb_prefixed") {
+		t.Fatal("custom TablePrefix and SingularTable were not applied")
+	}
+
+	recorder := &sqlRecorder{}
+	options := openConfig(t, env, func(cfg *kingbase.Config) {
+		cfg.DefaultStringSize = 191
+		cfg.DisableDatetimePrecision = true
+	}, gorm.Config{Logger: recorder})
+	t.Cleanup(func() { _ = options.Migrator().DropTable("kb_it_defaults") })
+	if err := options.AutoMigrate(&kbDefaults{}); err != nil {
+		t.Fatalf("AutoMigrate with sizing options: %v", err)
+	}
+	ddl := ""
+	for _, stmt := range recorder.stmts {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE TABLE") {
+			ddl = stmt
+			break
+		}
+	}
+	if !strings.Contains(ddl, "191") {
+		t.Fatalf("CREATE TABLE %q does not use DefaultStringSize 191", ddl)
+	}
+	if strings.Contains(ddl, "timestamptz(6)") {
+		t.Fatalf("CREATE TABLE %q keeps the precision while DisableDatetimePrecision is set", ddl)
+	}
+}
+
+const queryTable = "kb_it_queries"
+
+type kbQuery struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string
+	Score int
+}
+
+func (kbQuery) TableName() string { return queryTable }
+
+// runQuerySurface covers the API entry points the release notes promise beyond
+// plain CRUD: batching, first-or-create, conditional update and the aggregate
+// selectors.
+func runQuerySurface(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() { _ = db.Migrator().DropTable(queryTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbQuery{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	batch := make([]kbQuery, 0, 25)
+	for i := range 25 {
+		batch = append(batch, kbQuery{Name: fmt.Sprintf("batch-%02d", i), Score: 1})
+	}
+	if err := db.CreateInBatches(batch, 10).Error; err != nil {
+		t.Fatalf("CreateInBatches: %v", err)
+	}
+	if got := countRows(t, db, queryTable, "1 = 1"); got != 25 {
+		t.Fatalf("rows after CreateInBatches = %d, want 25", got)
+	}
+
+	var existing kbQuery
+	if err := db.Where("name = ?", "batch-00").First(&existing).Error; err != nil {
+		t.Fatalf("First: %v", err)
+	}
+	found := kbQuery{Name: "batch-00", Score: 7}
+	if err := db.Where("name = ?", "batch-00").FirstOrCreate(&found).Error; err != nil {
+		t.Fatalf("FirstOrCreate: %v", err)
+	}
+	if found.ID != existing.ID || found.Score != 1 {
+		t.Fatalf("FirstOrCreate returned %+v, want the existing row %+v", found, existing)
+	}
+
+	update := db.Model(&kbQuery{}).Where("name LIKE ?", "batch-%").Update("score", 9)
+	if update.Error != nil {
+		t.Fatalf("conditional Update: %v", update.Error)
+	}
+	if update.RowsAffected != 25 {
+		t.Fatalf("RowsAffected = %d, want 25", update.RowsAffected)
+	}
+	if got := countRows(t, db, queryTable, "score = ?", 9); got != 25 {
+		t.Fatalf("updated rows = %d, want 25", got)
+	}
+
+	var names []string
+	if err := db.Model(&kbQuery{}).Order("name").Pluck("name", &names).Error; err != nil {
+		t.Fatalf("Pluck: %v", err)
+	}
+	if len(names) != 25 || names[0] != "batch-00" {
+		t.Fatalf("Pluck returned %d names starting with %q", len(names), names[0])
+	}
+
+	var scores []int
+	if err := db.Model(&kbQuery{}).Distinct("score").Pluck("score", &scores).Error; err != nil {
+		t.Fatalf("Distinct: %v", err)
+	}
+	if len(scores) != 1 || scores[0] != 9 {
+		t.Fatalf("Distinct scores = %v, want [9]", scores)
+	}
+
+	var groups []struct {
+		Score int
+		Total int
+	}
+	if err := db.Model(&kbQuery{}).
+		Select("score, count(*) as total").
+		Group("score").
+		Having("count(*) >= ?", 25).
+		Scan(&groups).Error; err != nil {
+		t.Fatalf("Group/Having: %v", err)
+	}
+	if len(groups) != 1 || groups[0].Total != 25 {
+		t.Fatalf("Group/Having = %+v, want one group of 25", groups)
+	}
+}
+
+const lockingTable = "kb_it_locking"
+
+type kbLocking struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string
+}
+
+func (kbLocking) TableName() string { return lockingTable }
+
+// runLockingModes pins the locking options on a real second session: a row locked
+// for update must reject NOWAIT and be skipped by SKIP LOCKED, then be free after
+// the transaction ends.
+func runLockingModes(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() { _ = db.Migrator().DropTable(lockingTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.Migrator().CreateTable(&kbLocking{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+	if err := db.Create(&kbLocking{ID: 1, Name: "locked"}).Error; err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+
+	other := openConfig(t, env, nil, gorm.Config{})
+
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("Begin: %v", tx.Error)
+	}
+	defer func() { _ = tx.Rollback().Error }()
+
+	var held kbLocking
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&held, 1).Error; err != nil {
+		t.Fatalf("lock the row: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var blocked kbLocking
+	nowaitErr := other.WithContext(ctx).
+		Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).
+		First(&blocked, 1).Error
+	if nowaitErr == nil {
+		t.Fatal("NOWAIT read a row another session has locked for update")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("NOWAIT blocked until the context expired instead of failing: %v", nowaitErr)
+	}
+
+	skipCtx, skipCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer skipCancel()
+	var skipped kbLocking
+	skipErr := other.WithContext(skipCtx).
+		Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+		First(&skipped, 1).Error
+	if !errors.Is(skipErr, gorm.ErrRecordNotFound) {
+		t.Fatalf("SKIP LOCKED error = %v, want the locked row to be skipped", skipErr)
+	}
+
+	if err := tx.Rollback().Error; err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	var free kbLocking
+	if err := other.First(&free, 1).Error; err != nil {
+		t.Fatalf("read after release: %v", err)
+	}
+}
+
+const conflictTable = "kb_it_conflict"
+
+type kbConflictSmall struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:20"`
+}
+
+func (kbConflictSmall) TableName() string { return conflictTable }
+
+type kbConflictBig struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:60"`
+}
+
+func (kbConflictBig) TableName() string { return conflictTable }
+
+// runMigrationConflicts pins the failure modes a migration can hit: a wider column
+// is applied once and is then stable, a view cannot take a table's name, and a
+// rename onto an existing table is refused.
+func runMigrationConflicts(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() {
+		_ = db.Migrator().DropTable(conflictTable, conflictTable+"_renamed", conflictTable+"_other")
+	}
+	drop()
+	t.Cleanup(drop)
+
+	if err := db.AutoMigrate(&kbConflictSmall{}); err != nil {
+		t.Fatalf("AutoMigrate the narrow model: %v", err)
+	}
+	if err := db.AutoMigrate(&kbConflictBig{}); err != nil {
+		t.Fatalf("AutoMigrate the wider model: %v", err)
+	}
+	if modeOf(db) != kdriver.ModeSQLServer {
+		assertColumnLength(t, db, conflictTable, "name", 60)
+	}
+
+	recorder := &sqlRecorder{}
+	stable := openConfig(t, env, nil, gorm.Config{Logger: recorder})
+	if err := stable.AutoMigrate(&kbConflictBig{}); err != nil {
+		t.Fatalf("repeated AutoMigrate: %v", err)
+	}
+	for _, stmt := range recorder.stmts {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "ALTER") {
+			t.Fatalf("repeated AutoMigrate issued %q", stmt)
+		}
+	}
+
+	viewErr := db.Migrator().CreateView(conflictTable, gorm.ViewOption{
+		Query: db.Model(&kbConflictBig{}).Select("id, name"),
+	})
+	if viewErr == nil {
+		t.Fatal("CreateView accepted the name of an existing table")
+	}
+
+	if err := db.Migrator().RenameTable(&kbConflictBig{}, conflictTable+"_renamed"); err != nil {
+		t.Fatalf("RenameTable: %v", err)
+	}
+	if err := db.Migrator().CreateTable(&kbConflictSmall{}); err != nil {
+		t.Fatalf("CreateTable for a rename target: %v", err)
+	}
+	if err := db.Migrator().RenameTable(conflictTable+"_renamed", conflictTable); err == nil {
+		t.Fatal("RenameTable overwrote an existing table")
+	}
 }

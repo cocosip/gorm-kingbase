@@ -17,3 +17,12 @@ func TestPgIndexDDL(t *testing.T)               { runIndexDDL(t, "KINGBASE_PG_DS
 func TestPgLegacyTimeColumn(t *testing.T)       { runLegacyTimeColumn(t, "KINGBASE_PG_DSN") }
 func TestPgAssociations(t *testing.T)           { runAssociations(t, "KINGBASE_PG_DSN") }
 func TestPgMigratorDDL(t *testing.T)            { runMigratorDDL(t, "KINGBASE_PG_DSN") }
+func TestPgTransaction(t *testing.T)            { runTransaction(t, "KINGBASE_PG_DSN") }
+func TestPgPrepareStmt(t *testing.T)            { runPrepareStmt(t, "KINGBASE_PG_DSN") }
+func TestPgWithoutReturning(t *testing.T)       { runWithoutReturning(t, "KINGBASE_PG_DSN") }
+func TestPgAssociationsExtended(t *testing.T)   { runAssociationsExtended(t, "KINGBASE_PG_DSN") }
+func TestPgTypeBoundaries(t *testing.T)         { runTypeBoundaries(t, "KINGBASE_PG_DSN") }
+func TestPgNamingAndOptions(t *testing.T)       { runNamingAndOptions(t, "KINGBASE_PG_DSN") }
+func TestPgQuerySurface(t *testing.T)           { runQuerySurface(t, "KINGBASE_PG_DSN") }
+func TestPgLockingModes(t *testing.T)           { runLockingModes(t, "KINGBASE_PG_DSN") }
+func TestPgMigrationConflicts(t *testing.T)     { runMigrationConflicts(t, "KINGBASE_PG_DSN") }
