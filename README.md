@@ -22,10 +22,11 @@ server's `database_mode`: a conflict fails the connection instead of running SQL
 ## Status
 
 All four compatibility modes are **verified against a live KingbaseES deployment** (V009R001C010,
-`server_version` 12.1, go-kingbase v0.1.1, 2026-12-02): 44 integration tests pass (the same eleven cases
-in each mode, zero skips) — CRUD, generated keys single and batch, upsert, pagination, locking,
-savepoints, incremental migrations, index DDL, type round-trips and error translation. The accepted and
-rejected SQL forms are recorded in [docs/compatibility.md](docs/compatibility.md).
+`server_version` 12.1, go-kingbase v0.1.1, 2026-12-02): 52 integration tests pass (the same thirteen
+cases in each mode, zero skips) — CRUD, generated keys single and batch, upsert, pagination, locking,
+savepoints, incremental migrations, index DDL, associations, the migrator surface, type round-trips and
+error translation. The accepted and rejected SQL forms are recorded in
+[docs/compatibility.md](docs/compatibility.md).
 
 ## Quick start
 
@@ -69,9 +70,12 @@ documents). An external `Conn` requires a concrete `Mode`.
   `serial`/`bigserial` in `sqlserver` mode: SQL Server mode rejects the SQL-standard clause, and an
   `IDENTITY` column rejects the explicit key an upsert by primary key sends.
 - **Upsert** uses GORM's `ON CONFLICT` builder in all four modes; no `MERGE` callback is needed.
-- **`uint64`** maps to the mode's 20-digit exact type (`numeric(20,0)` / `decimal(20,0)`). Scanning into
-  `float64` loses precision beyond 2^53; scan into `uint64`, `string` or a decimal scanner instead. An
-  auto-increment `uint64` key is integral and therefore caps at 2^63-1.
+- **Integer widths** keep one spelling for signed and unsigned types, and that spelling is also the
+  auto-increment type, so a primary key and the foreign keys that reference it match and associations
+  migrate without extra tags. A `uint64` is therefore `bigint`: values above 2^63-1 are rejected by the
+  server, never truncated. Use `type:decimal(p,0)` for an exact larger number.
+- **Index tags** (`index`, `uniqueIndex`, `gorm.Model`'s soft-delete index) are created with a separate
+  `CREATE INDEX` after the table, because PostgreSQL DDL has no inline `INDEX` clause.
 - **String sizing** follows the tag first, then `DefaultStringSize`, then the mode's long-text type
   (`text` / `CLOB` / `longtext` / `nvarchar(max)`); there is no universal 191 limit.
 - **Identifiers** are always double quoted and never uppercased, so Oracle mode's case folding cannot

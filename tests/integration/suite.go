@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -374,12 +375,12 @@ func runTypes(t *testing.T, env string) {
 		// Not valid UTF-8: the driver must encode binary parameters as bytes, not
 		// as text (fixed in go-kingbase v0.1.1).
 		Blob:      []byte{0x00, 0xff, 0xfe, 'b', 0x00},
-		Count:     math.MaxUint64, // upper edge of the exact 20-digit numeric
+		Count:     math.MaxInt64, // largest value the integral uint64 column stores
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
 	if err := db.Create(user).Error; err != nil {
-		t.Fatalf("Create with uint64 boundary: %v", err)
+		t.Fatalf("Create with the integer boundary: %v", err)
 	}
 
 	var loaded kbUser
@@ -395,11 +396,18 @@ func runTypes(t *testing.T, env string) {
 	if string(loaded.Blob) != string(user.Blob) {
 		t.Fatalf("Blob = %q, want %q", loaded.Blob, user.Blob)
 	}
-	if loaded.Count != math.MaxUint64 {
-		t.Fatalf("Count = %d, want %d through the exact decimal path", loaded.Count, uint64(math.MaxUint64))
+	if loaded.Count != math.MaxInt64 {
+		t.Fatalf("Count = %d, want %d", loaded.Count, int64(math.MaxInt64))
 	}
 	if !loaded.CreatedAt.Equal(now) {
 		t.Fatalf("CreatedAt = %s, want %s", loaded.CreatedAt, now)
+	}
+
+	// A uint64 above 2^63-1 must be rejected by the server rather than stored;
+	// silently truncating or rounding it would corrupt the value.
+	overflow := &kbUser{ID: math.MaxInt64, Count: math.MaxUint64}
+	if err := db.Create(overflow).Error; err == nil {
+		t.Fatal("Create accepted a uint64 above 2^63-1")
 	}
 }
 
@@ -598,4 +606,243 @@ func runLegacyTimeColumn(t *testing.T, env string) {
 		return
 	}
 	t.Fatal("created_at column missing after AutoMigrate")
+}
+
+const (
+	parentTable = "kb_it_parents"
+	childTable  = "kb_it_children"
+)
+
+// kbParent and kbChild use uint keys, the shape GORM's own gorm.Model produces.
+// Their primary and foreign keys must share one column type, or the server
+// refuses to create the constraint.
+type kbParent struct {
+	ID        uint           `gorm:"primaryKey"`
+	Name      string         `gorm:"size:50"`
+	Children  []kbChild      `gorm:"foreignKey:ParentID"`
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+}
+
+func (kbParent) TableName() string { return parentTable }
+
+type kbChild struct {
+	ID       uint `gorm:"primaryKey"`
+	ParentID uint
+	Amount   int
+}
+
+func (kbChild) TableName() string { return childTable }
+
+func runAssociations(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	// DropTable reverses the given order, so list the parent first and the child
+	// last; otherwise the constraint blocks the drop and rows survive the run.
+	drop := func() { _ = db.Migrator().DropTable(parentTable, childTable) }
+	drop()
+	t.Cleanup(drop)
+
+	if err := db.AutoMigrate(&kbParent{}, &kbChild{}); err != nil {
+		t.Fatalf("AutoMigrate with an association: %v", err)
+	}
+
+	fkName := fmt.Sprintf("fk_%s_children", parentTable)
+	if !db.Migrator().HasConstraint(&kbChild{}, fkName) {
+		t.Fatalf("foreign key %s missing after AutoMigrate", fkName)
+	}
+	// gorm.DeletedAt carries an index tag, so CreateTable must follow up with a
+	// separate CREATE INDEX (PostgreSQL DDL has no inline INDEX clause).
+	if !db.Migrator().HasIndex(&kbParent{}, fmt.Sprintf("idx_%s_deleted_at", parentTable)) {
+		t.Fatal("soft-delete index missing after AutoMigrate")
+	}
+
+	parent := &kbParent{Name: "parent", Children: []kbChild{{Amount: 1}, {Amount: 2}}}
+	if err := db.Create(parent).Error; err != nil {
+		t.Fatalf("create with associations: %v", err)
+	}
+
+	var loaded kbParent
+	if err := db.Preload("Children").First(&loaded, "name = ?", "parent").Error; err != nil {
+		t.Fatalf("preload: %v", err)
+	}
+	if len(loaded.Children) != 2 {
+		t.Fatalf("preloaded %d children, want 2", len(loaded.Children))
+	}
+
+	orphan := db.Create(&kbChild{ParentID: 999999, Amount: 3}).Error
+	if !errors.Is(orphan, gorm.ErrForeignKeyViolated) {
+		t.Fatalf("orphan insert error = %v, want gorm.ErrForeignKeyViolated", orphan)
+	}
+
+	if err := db.Delete(&loaded).Error; err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	var visible, all int64
+	if err := db.Model(&kbParent{}).Count(&visible).Error; err != nil {
+		t.Fatalf("count visible: %v", err)
+	}
+	if err := db.Unscoped().Model(&kbParent{}).Count(&all).Error; err != nil {
+		t.Fatalf("count unscoped: %v", err)
+	}
+	if visible != 0 || all != 1 {
+		t.Fatalf("counts visible=%d all=%d, want 0 and 1", visible, all)
+	}
+}
+
+const ddlTable = "kb_it_ddl"
+
+// kbDDL models drive the migrator surface the shared CRUD cases do not touch.
+type kbDDL struct {
+	ID       uint64 `gorm:"primaryKey"`
+	Name     string `gorm:"size:50;index:kb_it_ddl_name_idx"`
+	Email    string `gorm:"size:80;unique"`
+	Nickname string `gorm:"size:20"`
+}
+
+func (kbDDL) TableName() string { return ddlTable }
+
+type kbDDLNoNickname struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:50;index:kb_it_ddl_name_idx"`
+	Email string `gorm:"size:80;unique"`
+}
+
+func (kbDDLNoNickname) TableName() string { return ddlTable }
+
+type kbDDLRenamed struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:50;index:kb_it_ddl_name_idx"`
+	Email string `gorm:"size:80;unique"`
+	Alias string `gorm:"size:20"`
+}
+
+func (kbDDLRenamed) TableName() string { return ddlTable }
+
+type kbDDLBig struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:120;index:kb_it_ddl_name_idx"`
+	Email string `gorm:"size:80;unique"`
+}
+
+func (kbDDLBig) TableName() string { return ddlTable }
+
+func runMigratorDDL(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() { _ = db.Migrator().DropTable(ddlTable, ddlTable+"_renamed") }
+	drop()
+	t.Cleanup(drop)
+
+	if err := db.Migrator().CreateTable(&kbDDLNoNickname{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+	if !db.Migrator().HasTable(&kbDDLNoNickname{}) {
+		t.Fatal("HasTable = false after CreateTable")
+	}
+
+	tables, err := db.Migrator().GetTables()
+	if err != nil {
+		t.Fatalf("GetTables: %v", err)
+	}
+	if !slices.Contains(tables, ddlTable) {
+		t.Fatalf("GetTables = %v, want it to contain %s", tables, ddlTable)
+	}
+	tableType, err := db.Migrator().TableType(&kbDDLNoNickname{})
+	if err != nil {
+		t.Fatalf("TableType: %v", err)
+	}
+	if !strings.EqualFold(tableType.Type(), "BASE TABLE") {
+		t.Fatalf("TableType = %q, want BASE TABLE", tableType.Type())
+	}
+
+	// The index tag must have become a real index.
+	if !db.Migrator().HasIndex(&kbDDLNoNickname{}, "kb_it_ddl_name_idx") {
+		t.Fatal("index from the model tag is missing")
+	}
+
+	uniqueName := db.NamingStrategy.UniqueName(ddlTable, "email")
+	if !db.Migrator().HasConstraint(&kbDDLNoNickname{}, uniqueName) {
+		t.Fatalf("unique constraint %s missing", uniqueName)
+	}
+	if err := db.Migrator().DropConstraint(&kbDDLNoNickname{}, uniqueName); err != nil {
+		t.Fatalf("DropConstraint: %v", err)
+	}
+	if db.Migrator().HasConstraint(&kbDDLNoNickname{}, uniqueName) {
+		t.Fatal("constraint still exists after DropConstraint")
+	}
+	if err := db.Migrator().CreateConstraint(&kbDDLNoNickname{}, uniqueName); err != nil {
+		t.Fatalf("CreateConstraint: %v", err)
+	}
+
+	if err := db.Migrator().AddColumn(&kbDDL{}, "Nickname"); err != nil {
+		t.Fatalf("AddColumn: %v", err)
+	}
+	if !db.Migrator().HasColumn(&kbDDL{}, "Nickname") {
+		t.Fatal("column missing after AddColumn")
+	}
+	if err := db.Migrator().RenameColumn(&kbDDLRenamed{}, "nickname", "Alias"); err != nil {
+		t.Fatalf("RenameColumn: %v", err)
+	}
+	if !db.Migrator().HasColumn(&kbDDLRenamed{}, "Alias") {
+		t.Fatal("column missing after RenameColumn")
+	}
+	if err := db.Migrator().DropColumn(&kbDDLRenamed{}, "Alias"); err != nil {
+		t.Fatalf("DropColumn: %v", err)
+	}
+	if err := db.Migrator().AlterColumn(&kbDDLBig{}, "Name"); err != nil {
+		t.Fatalf("AlterColumn: %v", err)
+	}
+	if mode := modeOf(db); mode != kdriver.ModeSQLServer {
+		// SQL Server mode reports no character length, so a size change cannot be
+		// detected or asserted there.
+		assertColumnLength(t, db, ddlTable, "name", 120)
+	}
+
+	if err := db.Migrator().CreateView("kb_it_ddl_view", gorm.ViewOption{
+		Query: db.Table(ddlTable).Select("id, name"),
+	}); err != nil {
+		t.Fatalf("CreateView: %v", err)
+	}
+	var viewRows int64
+	if err := db.Table("kb_it_ddl_view").Count(&viewRows).Error; err != nil {
+		t.Fatalf("query view: %v", err)
+	}
+	if err := db.Migrator().DropView("kb_it_ddl_view"); err != nil {
+		t.Fatalf("DropView: %v", err)
+	}
+
+	if err := db.Migrator().RenameTable(&kbDDLNoNickname{}, ddlTable+"_renamed"); err != nil {
+		t.Fatalf("RenameTable: %v", err)
+	}
+	if !db.Migrator().HasTable(ddlTable + "_renamed") {
+		t.Fatal("renamed table missing")
+	}
+}
+
+func modeOf(db *gorm.DB) kdriver.CompatibilityMode {
+	if d, ok := db.Dialector.(*kingbase.Dialector); ok {
+		return d.Mode()
+	}
+	return kdriver.ModeAuto
+}
+
+func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want int64) {
+	t.Helper()
+	types, err := db.Migrator().ColumnTypes(table)
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	for _, columnType := range types {
+		if columnType.Name() != column {
+			continue
+		}
+		length, ok := columnType.Length()
+		if !ok || length != want {
+			t.Fatalf("column %s length = %d (ok=%v), want %d", column, length, ok, want)
+		}
+		return
+	}
+	t.Fatalf("column %s missing", column)
 }

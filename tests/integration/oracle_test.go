@@ -17,3 +17,5 @@ func TestOracleAutoMigrateIncremental(t *testing.T) {
 func TestOracleConcurrentWrites(t *testing.T) { runConcurrentWrites(t, "KINGBASE_ORACLE_DSN") }
 func TestOracleIndexDDL(t *testing.T)         { runIndexDDL(t, "KINGBASE_ORACLE_DSN") }
 func TestOracleLegacyTimeColumn(t *testing.T) { runLegacyTimeColumn(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleAssociations(t *testing.T)     { runAssociations(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleMigratorDDL(t *testing.T)      { runMigratorDDL(t, "KINGBASE_ORACLE_DSN") }

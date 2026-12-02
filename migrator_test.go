@@ -33,6 +33,15 @@ func recordingConfig() Config {
 	}
 }
 
+// indexedTestUser carries an index tag, so CreateTable has an index to emit
+// after the table.
+type indexedTestUser struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:50;index:idx_indexed_test_users_name"`
+}
+
+func (indexedTestUser) TableName() string { return "indexed_test_users" }
+
 func TestCreateTableSQL(t *testing.T) {
 	cfg := recordingConfig()
 	db, pool := openExecuting(t, cfg)
@@ -98,21 +107,29 @@ func TestTypeAliases(t *testing.T) {
 		reported string
 		want     string
 	}{
+		{kdriver.ModePG, "INT2", "smallint"},
+		{kdriver.ModePG, "INT4", "integer"},
 		{kdriver.ModePG, "INT8", "bigint"},
 		{kdriver.ModePG, "FLOAT8", "double precision"},
 		{kdriver.ModePG, "FLOAT4", "real"},
 
+		{kdriver.ModeOracle, "INT2", "smallint"},
+		{kdriver.ModeOracle, "INT4", "integer"},
 		{kdriver.ModeOracle, "INT8", "bigint"},
 		{kdriver.ModeOracle, "BYTEA", "blob"},
 		{kdriver.ModeOracle, "VARCHAR", "varchar2"},
 		{kdriver.ModeOracle, "TEXT", "clob"},
 
+		{kdriver.ModeMySQL, "INT2", "smallint"},
+		{kdriver.ModeMySQL, "INT4", "int"},
 		{kdriver.ModeMySQL, "INT8", "bigint"},
 		{kdriver.ModeMySQL, "FLOAT8", "double"},
 		{kdriver.ModeMySQL, "NUMERIC", "decimal"},
 		{kdriver.ModeMySQL, "BYTEA", "blob"},
 		{kdriver.ModeMySQL, "TEXT", "longtext"},
 
+		{kdriver.ModeSQLServer, "INT2", "smallint"},
+		{kdriver.ModeSQLServer, "INT4", "int"},
 		{kdriver.ModeSQLServer, "INT8", "bigint"},
 		{kdriver.ModeSQLServer, "FLOAT8", "float"},
 		{kdriver.ModeSQLServer, "NUMERIC", "decimal"},
@@ -127,6 +144,33 @@ func TestTypeAliases(t *testing.T) {
 		if got := profile.typeAliases[strings.ToLower(tc.reported)]; got != tc.want {
 			t.Errorf("mode %s alias %q = %q, want %q", tc.mode, tc.reported, got, tc.want)
 		}
+	}
+}
+
+// TestCreateTableEmitsSeparateIndex pins the index-tag path: PostgreSQL DDL has
+// no inline INDEX clause, so CreateTable must follow the table with CREATE INDEX.
+func TestCreateTableEmitsSeparateIndex(t *testing.T) {
+	cfg := recordingConfig()
+	db, pool := openExecuting(t, cfg)
+
+	if err := db.Migrator().CreateTable(&indexedTestUser{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+	if len(pool.queries) < 2 {
+		t.Fatalf("CreateTable executed %d statements, want the table and its index", len(pool.queries))
+	}
+	if strings.Contains(pool.queries[0], "INDEX") {
+		t.Fatalf("CREATE TABLE %q inlines the index, which PostgreSQL rejects", pool.queries[0])
+	}
+	indexed := false
+	for _, query := range pool.queries[1:] {
+		if strings.Contains(query, `CREATE INDEX "idx_indexed_test_users_name"`) {
+			indexed = true
+			break
+		}
+	}
+	if !indexed {
+		t.Fatalf("no CREATE INDEX followed the table: %v", pool.queries)
 	}
 }
 

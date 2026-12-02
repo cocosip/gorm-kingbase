@@ -25,8 +25,14 @@ type Migrator struct {
 // Migrator implements gorm.Dialector.
 func (d *Dialector) Migrator(db *gorm.DB) gorm.Migrator {
 	return Migrator{
-		Migrator: migrator.Migrator{Config: migrator.Config{DB: db, Dialector: d}},
-		profile:  d.profile,
+		Migrator: migrator.Migrator{Config: migrator.Config{
+			DB:        db,
+			Dialector: d,
+			// PostgreSQL DDL has no inline INDEX clause, so an index tag has to
+			// become a separate CREATE INDEX after the table exists.
+			CreateIndexAfterCreateTable: true,
+		}},
+		profile: d.profile,
 	}
 }
 
@@ -133,6 +139,17 @@ func isZoneLessTime(base string) bool {
 func (m Migrator) CurrentDatabase() (name string) {
 	m.DB.Raw("SELECT current_schema()").Scan(&name)
 	return
+}
+
+// GetTables reads the current schema's tables. It is overridden because the
+// generic implementation calls the embedded migrator's CurrentDatabase, which is
+// MySQL's SELECT DATABASE(), so it would filter on an empty schema.
+func (m Migrator) GetTables() ([]string, error) {
+	var tables []string
+	err := m.DB.Raw(
+		"SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
+	).Scan(&tables).Error
+	return tables, err
 }
 
 // HasIndex overrides the generic MySQL information_schema.statistics lookup.

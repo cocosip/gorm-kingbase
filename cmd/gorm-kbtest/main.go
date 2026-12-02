@@ -15,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -28,6 +29,11 @@ import (
 )
 
 const tableName = "kb_matrix_users"
+
+const (
+	parentTable = "kb_matrix_parents"
+	childTable  = "kb_matrix_children"
+)
 
 // user is the model every case uses. Its types cover the documented mapping:
 // identity key, sized text, integers, float, bool, binary and the exact
@@ -63,6 +69,25 @@ type userWithNickname struct {
 }
 
 func (userWithNickname) TableName() string { return tableName }
+
+// parent and child use uint keys, the shape gorm.Model produces. Their key
+// types must match or the server refuses the foreign key.
+type parent struct {
+	ID        uint           `gorm:"primaryKey"`
+	Name      string         `gorm:"size:50"`
+	Children  []child        `gorm:"foreignKey:ParentID"`
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+}
+
+func (parent) TableName() string { return parentTable }
+
+type child struct {
+	ID       uint `gorm:"primaryKey"`
+	ParentID uint
+	Amount   int
+}
+
+func (child) TableName() string { return childTable }
 
 // Status is the outcome of one case in one mode.
 type Status string
@@ -225,6 +250,7 @@ func cases() []testCase {
 		{"locking", runLocking},
 		{"savepoint", runSavepoint},
 		{"types", runTypes},
+		{"associations", runAssociations},
 		{"error-translation", runErrorTranslation},
 		{"incremental-ddl", runIncrementalDDL},
 	}
@@ -427,7 +453,7 @@ func runTypes(db *gorm.DB) error {
 		Age:       -42,
 		Score:     -1.25,
 		Blob:      []byte{0x00, 0xff, 0xfe, 'b', 0x00},
-		Count:     ^uint64(0),
+		Count:     math.MaxInt64, // largest value the integral uint64 column stores
 		CreatedAt: now,
 	}
 	if err := db.Create(row).Error; err != nil {
@@ -437,14 +463,58 @@ func runTypes(db *gorm.DB) error {
 	if err := db.First(&loaded, "id = ?", row.ID).Error; err != nil {
 		return err
 	}
-	if loaded.Count != ^uint64(0) {
-		return fmt.Errorf("count = %d, want the full uint64 range", loaded.Count)
+	if loaded.Count != math.MaxInt64 {
+		return fmt.Errorf("count = %d, want %d", loaded.Count, int64(math.MaxInt64))
 	}
 	if string(loaded.Blob) != string(row.Blob) {
 		return fmt.Errorf("blob = %v, want %v", loaded.Blob, row.Blob)
 	}
 	if !loaded.CreatedAt.Equal(now) {
 		return fmt.Errorf("created_at = %s, want %s", loaded.CreatedAt, now)
+	}
+	return nil
+}
+
+func runAssociations(db *gorm.DB) error {
+	drop := func() { _ = db.Migrator().DropTable(parentTable, childTable) }
+	drop()
+	defer drop()
+
+	if err := db.AutoMigrate(&parent{}, &child{}); err != nil {
+		return err
+	}
+	if !db.Migrator().HasConstraint(&child{}, "fk_"+parentTable+"_children") {
+		return errors.New("foreign key constraint missing")
+	}
+	if !db.Migrator().HasIndex(&parent{}, "idx_"+parentTable+"_deleted_at") {
+		return errors.New("soft-delete index missing")
+	}
+
+	row := &parent{Name: "parent", Children: []child{{Amount: 1}, {Amount: 2}}}
+	if err := db.Create(row).Error; err != nil {
+		return err
+	}
+	var loaded parent
+	if err := db.Preload("Children").First(&loaded, "name = ?", "parent").Error; err != nil {
+		return err
+	}
+	if len(loaded.Children) != 2 {
+		return fmt.Errorf("preloaded %d children, want 2", len(loaded.Children))
+	}
+
+	if err := db.Create(&child{ParentID: 999999, Amount: 3}).Error; !errors.Is(err, gorm.ErrForeignKeyViolated) {
+		return fmt.Errorf("orphan insert error = %v, want gorm.ErrForeignKeyViolated", err)
+	}
+
+	if err := db.Delete(&loaded).Error; err != nil {
+		return err
+	}
+	var visible int64
+	if err := db.Model(&parent{}).Count(&visible).Error; err != nil {
+		return err
+	}
+	if visible != 0 {
+		return fmt.Errorf("visible parents = %d after a soft delete, want 0", visible)
 	}
 	return nil
 }

@@ -1,6 +1,8 @@
 package kingbase
 
 import (
+	"strings"
+
 	"gorm.io/gorm/schema"
 )
 
@@ -10,9 +12,10 @@ import (
 // docs/compatibility.md.
 type dataTypes struct {
 	boolean string
-	// ints and uints are indexed by Go width in bits: 8, 16, 32 and 64.
-	ints  [4]string
-	uints [4]string
+	// ints is indexed by Go width in bits: 8, 16, 32 and 64. A width's signed and
+	// unsigned types share one spelling, because a foreign key must have the same
+	// type as the key it references, and identity keys are integral.
+	ints [4]string
 
 	floatExact func(precision, scale int) string
 	float32    string
@@ -32,21 +35,27 @@ type dataTypes struct {
 // gorm:"type:..." tag always wins: the driver passes explicit SQL type names
 // through, and this mapping must not second-guess them.
 func (d *Dialector) DataTypeOf(field *schema.Field) string {
+	// GORM copies TagSettings onto the fields a relationship builds, without
+	// applying the tag to DataType, so the tag is checked here rather than relying
+	// on the logical DataType alone. A logical tag such as type:string still goes
+	// through the mode table.
+	if tag, ok := field.TagSettings["TYPE"]; ok && !isLogicalType(tag) {
+		return tag
+	}
+
 	types := d.profile.types
+	if field.Name == "UserID" {
+		println("DEBUG DataTypeOf", field.Name, string(field.DataType), field.TagSettings["TYPE"], field.IndirectFieldType.String())
+	}
 
 	switch field.DataType {
 	case schema.Bool:
 		return types.boolean
-	case schema.Int:
+	case schema.Int, schema.Uint:
 		if field.AutoIncrement {
 			return d.identityType(field)
 		}
 		return types.ints[widthIndex(field.Size)]
-	case schema.Uint:
-		if field.AutoIncrement {
-			return d.identityType(field)
-		}
-		return types.uints[widthIndex(field.Size)]
 	case schema.Float:
 		return d.floatTypeOf(field)
 	case schema.String:
@@ -57,6 +66,17 @@ func (d *Dialector) DataTypeOf(field *schema.Field) string {
 		return types.bytes(uint(field.Size))
 	default:
 		return string(field.DataType)
+	}
+}
+
+// isLogicalType reports whether a type tag names a GORM logical type instead of a
+// SQL type.
+func isLogicalType(tag string) bool {
+	switch schema.DataType(strings.ToLower(tag)) {
+	case schema.Bool, schema.Int, schema.Uint, schema.Float, schema.String, schema.Time, schema.Bytes:
+		return true
+	default:
+		return false
 	}
 }
 
