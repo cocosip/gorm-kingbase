@@ -7,7 +7,7 @@ tracks progress directly; this file is the single source of truth for "what is d
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
-go-kingbase v0.1.1, 2026-12-02): 88 integration tests pass (22 cases × 4 modes, zero skips), the offline
+go-kingbase v0.1.2, 2026-12-03): 88 integration tests pass (22 cases × 4 modes, zero skips), the offline
 suite is green, and `golangci-lint run --build-tags=integration ./...` reports 0 issues. Every mode's
 type spellings, pagination, locking, upsert, generated keys, DDL and error translation are covered by
 those tests; the evidence is recorded per mode in [compatibility.md](compatibility.md).
@@ -25,9 +25,13 @@ The release-readiness pass then added the cases the plan did not name: transacti
 boundaries, exact decimals scanned into strings, identifier truncation, the two sizing options, the
 query surface (batching, `FirstOrCreate`, aggregates), two-session locking with `NOWAIT`/`SKIP LOCKED`,
 migration conflicts and quoting/`Explain` fuzz targets with benchmarks. Two live findings belong to
-go-kingbase and are recorded in [compatibility.md](compatibility.md): its timestamptz decoder rejects the
-year 10000 text a UTC+8 session renders for an instant at the end of 9999, and its `LastInsertId` capture
-exists only in `pg` mode, so `WithoutReturning` cannot recover a generated key elsewhere.
+go-kingbase; both are fixed in **v0.1.2**, which is now the pinned baseline. Its timestamptz decoder used
+to reject the year-10000 wall clock a UTC+8 session renders for the last instant of 9999, and its
+`LastInsertId` capture used to exist only in `pg` mode so `WithoutReturning` could not recover a key
+elsewhere. `Test*TypeBoundaries` now round-trips `9999-12-31T23:59:59.999999Z` and
+`Test*WithoutReturning` asserts the captured key in every mode. A third gap, SQL Server mode's unreported
+character length, is closed here instead: `Migrator.ColumnTypes` reads `pg_attribute.atttypmod` for
+columns the driver leaves lengthless, so a `size:` change is applied in every mode.
 
 Live acceptance changed four planned decisions, each because the server contradicted an assumption:
 
@@ -74,7 +78,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
-| G01 | Initialize module | `go.mod`: module `github.com/cocosip/gorm-kingbase`, `go 1.26.0`; `doc.go` package comment. The two dependency baselines (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-kingbase@v0.1.1`, no `replace`) are recorded in design.md and pinned by G10, the first task that imports them — `go mod tidy` must stay clean at every commit | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
+| G01 | Initialize module | `go.mod`: module `github.com/cocosip/gorm-kingbase`, `go 1.26.0`; `doc.go` package comment. The two dependency baselines (`gorm.io/gorm@v1.31.2`, `github.com/cocosip/go-kingbase@v0.1.2`, no `replace`) are recorded in design.md and pinned by G10, the first task that imports them — `go mod tidy` must stay clean at every commit | — | `go build ./...`, `go vet ./...` and `go mod tidy -diff` pass | ✅ |
 | G02 | README skeleton | Purpose, supported modes, quick start matching design.md §4, documentation index, `sslmode` default warning | G01 | Review passes | ✅ |
 | G03 | CI/CD skeleton | `.github/workflows/ci.yml` (matrix build + vet + tests, race/coverage, integration compile check, gofmt, `go mod tidy -diff`, actionlint, golangci-lint), `codeql.yml`, `release.yml`, `dependabot.yml`, `.golangci.yml`, `.gitignore`, `.gitattributes` (LF normalization) | G01 | Workflow files present and lint-clean; local equivalents (`gofmt -l`, `go mod tidy -diff`, `go test ./...`) pass | ✅ |
 | G04 | Design and development documents | `docs/design.md`, `docs/development.md` in English, consistent cross-references | — | Review passes | ✅ |
@@ -110,7 +114,7 @@ Live acceptance changed four planned decisions, each because the server contradi
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
 | G21 | Offline test suite | Unit + SQL snapshots for G10–G20 using a real offline configuration (external `Conn`, concrete `Mode`, `SkipInitializeWithVersion`) and a recording pool; failure paths through `gorm.Open`; no live database required | G10–G20 | `go test ./... -count=1` passes offline; no test requires a DSN | ✅ |
-| G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, generated keys (single and batch), upsert, pagination, locking, savepoints, AutoMigrate and incremental DDL, index DDL, associations, migrator DDL, transactions, prepared statements, two-session locking, type boundaries, naming and sizing options, the query surface, migration conflicts, a zone-less-time guard, type round-trips including the uint64 boundary and NUL bytes in `bytea`, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | **Live 2026-12-02: KingbaseES V009R001C010, `server_version` 12.1, `mode=pg`, `ModeVerified=true`, go-kingbase v0.1.1 — 22 pass, 0 fail, 0 skip.** Missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ✅ |
+| G22 | `pg` integration tests | Build tag `integration`, `KINGBASE_PG_DSN`: CRUD, generated keys (single and batch), upsert, pagination, locking, savepoints, AutoMigrate and incremental DDL, index DDL, associations, migrator DDL, transactions, prepared statements, two-session locking, type boundaries, naming and sizing options, the query surface, migration conflicts, a zone-less-time guard, type round-trips including the uint64 boundary and NUL bytes in `bytea`, error translation, concurrency; functions named `TestPg…` so `-run Pg` selects them | G13–G20 | **Live 2026-12-03: KingbaseES V009R001C010, `server_version` 12.1, `mode=pg`, `ModeVerified=true`, go-kingbase v0.1.2 — 22 pass, 0 fail, 0 skip.** Missing DSN is a skip, not a pass; a `-run` filter that matches nothing is not acceptance | ✅ |
 | G23 | Usage documentation | README: DSN/`sslmode` default, mode selection and precedence, one mode per DB, quoting case behavior, time column semantics, `uint64`/decimal scanning, `WithoutReturning` limits, extension pointers | G21, G22 | Review passes; every claim backed by a passing test or acceptance record | ✅ |
 
 ---
@@ -209,6 +213,7 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 All tasks are complete: the four modes, the matrix runner, the extension bridge and the release
 paperwork each carry a live or offline acceptance record in their row.
+
 
 
 

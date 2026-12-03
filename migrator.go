@@ -76,6 +76,94 @@ func (v columnTypeView) Length() (int64, bool) {
 	return v.columnMetadata.Length()
 }
 
+// columnLengthView reports a character length the driver could not supply.
+type columnLengthView struct {
+	columnMetadata
+	length int64
+}
+
+func (v columnLengthView) Length() (int64, bool) { return v.length, true }
+
+// ColumnTypes fills in a character length the driver leaves unreported. The SQL
+// Server compatibility mode reports nvarchar without a length, although the
+// server keeps it in pg_attribute.atttypmod; without it a size change would be
+// invisible to AutoMigrate. One catalog query per table does it for every column
+// the driver could not answer for.
+func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
+	columnTypes, err := m.Migrator.ColumnTypes(value)
+	if err != nil {
+		return nil, err
+	}
+
+	var table string
+	if err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		table = stmt.Table
+		return nil
+	}); err != nil {
+		return columnTypes, nil
+	}
+
+	needsLength := false
+	for _, columnType := range columnTypes {
+		if _, ok := columnType.Length(); !ok &&
+			isTextBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName()))) {
+			needsLength = true
+			break
+		}
+	}
+	if !needsLength {
+		return columnTypes, nil
+	}
+
+	lengths, err := m.characterLengths(table)
+	if err != nil {
+		return columnTypes, nil
+	}
+
+	for i, columnType := range columnTypes {
+		if _, ok := columnType.Length(); ok {
+			continue
+		}
+		if !isTextBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName()))) {
+			continue
+		}
+		if length, ok := lengths[columnType.Name()]; ok {
+			columnTypes[i] = columnLengthView{columnMetadata: columnType, length: length}
+		}
+	}
+	return columnTypes, nil
+}
+
+// characterLengths reads the declared character length of every column in a
+// table. atttypmod stores it as a length plus a fixed header, and a value below
+// the header means "no length".
+func (m Migrator) characterLengths(table string) (map[string]int64, error) {
+	rows, err := m.DB.Raw(`
+SELECT a.attname, a.atttypmod
+FROM pg_attribute AS a
+JOIN pg_class AS t ON t.oid = a.attrelid
+JOIN pg_namespace AS n ON n.oid = t.relnamespace
+WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.atttypmod >= 4`,
+		truncateIdentifier(table)).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	lengths := make(map[string]int64)
+	for rows.Next() {
+		var (
+			name   string
+			typmod int64
+		)
+		if err := rows.Scan(&name, &typmod); err != nil {
+			return nil, err
+		}
+		lengths[name] = typmod - 4
+	}
+	return lengths, rows.Err()
+}
+
 // MigrateColumn normalizes the column view before the generic comparison runs.
 func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
 	if field.IgnoreMigration {
@@ -116,7 +204,7 @@ func baseTypeOf(sqlType string) string {
 // compare, which is the only case where Length is meaningful.
 func isTextBase(base string) bool {
 	switch base {
-	case "varchar", "varchar2", "nvarchar", "char", "text":
+	case "varchar", "varchar2", "nvarchar", "char", "nchar", "bpchar", "text":
 		return true
 	default:
 		return false

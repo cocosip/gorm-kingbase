@@ -22,7 +22,7 @@ server's `database_mode`: a conflict fails the connection instead of running SQL
 ## Status
 
 All four compatibility modes are **verified against a live KingbaseES deployment** (V009R001C010,
-`server_version` 12.1, go-kingbase v0.1.1, 2026-12-02): 88 integration tests pass (the same twenty-two
+`server_version` 12.1, go-kingbase v0.1.2, 2026-12-03): 88 integration tests pass (the same twenty-two
 cases in each mode, zero skips) — CRUD, generated keys single and batch, upsert, pagination, two-session
 locking with `NOWAIT`/`SKIP LOCKED`, savepoints and transactions, incremental migrations, index DDL,
 every association kind, the migrator surface, prepared statements, the query surface, type boundaries and
@@ -84,9 +84,8 @@ documents). An external `Conn` requires a concrete `Mode`.
   rename a column; a caller-supplied `NamingStrategy` is left untouched (the default truncates to 63
   bytes, the PG-wire limit).
 - **`WithoutReturning`** is only for proxies that reject `RETURNING`; key population then depends on the
-  driver's opt-in `get_last_insert_id`, which recovers a key in `pg` mode only. MySQL mode's
-  `LAST_INSERT_ID()` is not set by an identity column, and the other modes have no capture, so supply the
-  key yourself there.
+  driver's opt-in `get_last_insert_id`, which recovers a key on the same connection in every mode but
+  cannot populate batch inserts.
 - **Arrays** need the driver's own value type and an explicit SQL type:
   `Tags kdriver.Array[string] \`gorm:"type:text[]"\``. A plain `[]string` is encoded as a record and
   rejected, and SQL Server mode rejects the `[]` syntax itself.
@@ -156,3 +155,4 @@ Live acceptance runs are explicit and local; each mode takes its own DSN
 
 Apache License 2.0 — see [LICENSE](LICENSE). The license matches the base driver
 [go-kingbase](https://github.com/cocosip/go-kingbase), which is also Apache-2.0.
+

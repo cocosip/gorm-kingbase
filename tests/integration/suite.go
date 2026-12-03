@@ -794,11 +794,7 @@ func runMigratorDDL(t *testing.T, env string) {
 	if err := db.Migrator().AlterColumn(&kbDDLBig{}, "Name"); err != nil {
 		t.Fatalf("AlterColumn: %v", err)
 	}
-	if mode := modeOf(db); mode != kdriver.ModeSQLServer {
-		// SQL Server mode reports no character length, so a size change cannot be
-		// detected or asserted there.
-		assertColumnLength(t, db, ddlTable, "name", 120)
-	}
+	assertColumnLength(t, db, ddlTable, "name", 120)
 
 	if err := db.Migrator().CreateView("kb_it_ddl_view", gorm.ViewOption{
 		Query: db.Table(ddlTable).Select("id, name"),
@@ -819,13 +815,6 @@ func runMigratorDDL(t *testing.T, env string) {
 	if !db.Migrator().HasTable(ddlTable + "_renamed") {
 		t.Fatal("renamed table missing")
 	}
-}
-
-func modeOf(db *gorm.DB) kdriver.CompatibilityMode {
-	if d, ok := db.Dialector.(*kingbase.Dialector); ok {
-		return d.Mode()
-	}
-	return kdriver.ModeAuto
 }
 
 func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want int64) {
@@ -1028,10 +1017,10 @@ type kbNoReturning struct {
 
 func (kbNoReturning) TableName() string { return noReturningTable }
 
-// runWithoutReturning pins what a proxy that rejects RETURNING can rely on: the
-// insert omits RETURNING, an explicit key always works, and a generated key is
-// only recovered where the driver's capture supports it (pg mode). Without the
-// capture GORM reports the missing key and rolls the create back.
+// runWithoutReturning pins what a proxy that rejects RETURNING can rely on: no
+// statement carries RETURNING, and the driver's get_last_insert_id recovers the
+// generated key on the same connection in every mode. Without that opt-in no key
+// can be read, so GORM reports the missing key and rolls the create back.
 func runWithoutReturning(t *testing.T, env string) {
 	t.Helper()
 
@@ -1058,25 +1047,13 @@ func runWithoutReturning(t *testing.T, env string) {
 		t.Fatalf("AutoMigrate: %v", err)
 	}
 
-	// pg and MySQL modes recover a key without RETURNING; Oracle and SQL Server
-	// modes have no capture path at all, so even an explicit key fails here. The
-	// dialect cannot fix that: GORM always asks for LastInsertId when RETURNING is
-	// absent, and only the driver can answer it.
 	explicit := &kbNoReturning{ID: 7, Name: "explicit"}
-	explicitErr := db.Create(explicit).Error
-	switch modeOf(db) {
-	case kdriver.ModePG, kdriver.ModeMySQL:
-		if explicitErr != nil {
-			t.Fatalf("Create with an explicit key: %v", explicitErr)
-		}
-		var loaded kbNoReturning
-		if err := db.First(&loaded, 7).Error; err != nil {
-			t.Fatalf("First after an explicit-key insert: %v", err)
-		}
-	default:
-		if explicitErr == nil || !strings.Contains(explicitErr.Error(), "LastInsertId is unavailable") {
-			t.Fatalf("Create without RETURNING error = %v, want the driver's missing-key error", explicitErr)
-		}
+	if err := db.Create(explicit).Error; err != nil {
+		t.Fatalf("Create with an explicit key: %v", err)
+	}
+	var loaded kbNoReturning
+	if err := db.First(&loaded, 7).Error; err != nil {
+		t.Fatalf("First after an explicit-key insert: %v", err)
 	}
 	for _, stmt := range recorder.stmts {
 		if strings.Contains(strings.ToUpper(stmt), " RETURNING ") {
@@ -1086,19 +1063,12 @@ func runWithoutReturning(t *testing.T, env string) {
 
 	generated := &kbNoReturning{Name: "captured"}
 	captureErr := db.Create(generated).Error
-	switch modeOf(db) {
-	case kdriver.ModePG:
-		// The driver reads the key back on the same connection.
-		if captureErr != nil || generated.ID == 0 {
-			t.Fatalf("pg-mode capture error = %v, key = %d", captureErr, generated.ID)
-		}
-	default:
-		// Oracle and SQL Server modes have no capture, and MySQL mode's
-		// LAST_INSERT_ID is not set by an identity column: the key stays unset
-		// rather than being guessed.
-		if captureErr == nil && generated.ID != 0 {
-			t.Fatalf("mode %s reported key %d, want no key without RETURNING", modeOf(db), generated.ID)
-		}
+	if captureErr != nil || generated.ID == 0 {
+		t.Fatalf("capture error = %v, key = %d, want the key read back from the session", captureErr, generated.ID)
+	}
+	var captured kbNoReturning
+	if err := db.First(&captured, generated.ID).Error; err != nil {
+		t.Fatalf("First with the captured key: %v", err)
 	}
 
 	// Without the capture no key can be read, so GORM fails the create and its
@@ -1253,10 +1223,10 @@ type kbBoundary struct {
 
 func (kbBoundary) TableName() string { return boundaryTable }
 
-// runTypeBoundaries pins the integer edges, the earliest calendar year, the last
-// full year and an exact decimal scanned into a string. The final hours of year
-// 9999 are out of reach in a UTC+8 session: the server renders the instant as
-// year 10000 and the driver refuses to decode it.
+// runTypeBoundaries pins the integer edges, the outermost calendar instants and
+// an exact decimal scanned into a string. The last instant of year 9999 is
+// included: a UTC+8 session renders it with a year-10000 wall clock, which the
+// driver accepts and maps back to the same instant.
 func runTypeBoundaries(t *testing.T, env string) {
 	t.Helper()
 	db := open(t, env)
@@ -1277,7 +1247,7 @@ func runTypeBoundaries(t *testing.T, env string) {
 		I32:    math.MinInt32,
 		U32:    math.MaxUint32,
 		Early:  time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
-		Late:   time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC),
+		Late:   time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC),
 		Amount: amount,
 	}
 	if err := db.Create(boundary).Error; err != nil {
@@ -1589,9 +1559,9 @@ func runMigrationConflicts(t *testing.T, env string) {
 	if err := db.AutoMigrate(&kbConflictBig{}); err != nil {
 		t.Fatalf("AutoMigrate the wider model: %v", err)
 	}
-	if modeOf(db) != kdriver.ModeSQLServer {
-		assertColumnLength(t, db, conflictTable, "name", 60)
-	}
+	// Every mode must detect the wider column, including SQL Server mode, whose
+	// driver reports no length and relies on the catalog fallback.
+	assertColumnLength(t, db, conflictTable, "name", 60)
 
 	recorder := &sqlRecorder{}
 	stable := openConfig(t, env, nil, gorm.Config{Logger: recorder})
