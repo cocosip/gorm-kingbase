@@ -2,6 +2,7 @@ package kingbase
 
 import (
 	"database/sql"
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -76,19 +77,72 @@ func (v columnTypeView) Length() (int64, bool) {
 	return v.columnMetadata.Length()
 }
 
-// columnLengthView reports a character length the driver could not supply.
-type columnLengthView struct {
+// Nullable hides the live nullability from the generic comparison: its only
+// branch for it emits ALTER COLUMN … TYPE …, which cannot set or drop a
+// constraint (with NOT NULL it is a syntax error in three of the four modes),
+// so nullability is applied explicitly in MigrateColumn instead.
+func (v columnTypeView) Nullable() (bool, bool) { return false, false }
+
+// columnView reports a catalog answer where the driver's result metadata has
+// none: a character length the SQL Server mode omits, plus nullability and
+// default values, which no mode can carry in a RowDescription.
+type columnView struct {
 	columnMetadata
-	length int64
+	length        int64
+	lengthKnown   bool
+	lengthOK      bool
+	nullable      bool
+	nullableKnown bool
+	defaultValue  string
+	defaultKnown  bool
 }
 
-func (v columnLengthView) Length() (int64, bool) { return v.length, true }
+func (v columnView) Length() (int64, bool) {
+	if v.lengthKnown {
+		return v.length, v.lengthOK
+	}
+	return v.columnMetadata.Length()
+}
 
-// ColumnTypes fills in a character length the driver leaves unreported. The SQL
-// Server compatibility mode reports nvarchar without a length, although the
-// server keeps it in pg_attribute.atttypmod; without it a size change would be
-// invisible to AutoMigrate. One catalog query per table does it for every column
-// the driver could not answer for.
+func (v columnView) Nullable() (bool, bool) {
+	if v.nullableKnown {
+		return v.nullable, true
+	}
+	return v.columnMetadata.Nullable()
+}
+
+func (v columnView) DefaultValue() (string, bool) {
+	if v.defaultKnown {
+		return v.defaultValue, true
+	}
+	return v.columnMetadata.DefaultValue()
+}
+
+const (
+	// characterTypmodHeader is the fixed offset PostgreSQL adds to a declared
+	// character length.
+	characterTypmodHeader = 4
+	// unboundedCharacterTypmod marks a "max" character type in the SQL Server
+	// compatibility mode. It is far above every declarable width (4000 there),
+	// so it must never be reported as one.
+	unboundedCharacterTypmod = 0x20000000
+)
+
+// characterLength turns a character type's typmod into its declared length,
+// reporting false for "no length", "unbounded" and anything else that is not a
+// declarable width.
+func characterLength(typmod int64) (int64, bool) {
+	if typmod < characterTypmodHeader || typmod >= unboundedCharacterTypmod {
+		return 0, false
+	}
+	return typmod - characterTypmodHeader, true
+}
+
+// ColumnTypes fills in what the driver's result metadata cannot supply: a
+// character length the SQL Server mode leaves unreported (the server keeps it in
+// pg_attribute.atttypmod), plus nullability and default values (a RowDescription
+// carries neither). Each catalog query runs once per table, and only when a
+// column needs it.
 func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 	columnTypes, err := m.Migrator.ColumnTypes(value)
 	if err != nil {
@@ -103,47 +157,91 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 		return columnTypes, nil
 	}
 
-	needsLength := false
+	needLength, needCatalog := false, false
 	for _, columnType := range columnTypes {
-		if _, ok := columnType.Length(); !ok &&
-			isTextBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName()))) {
-			needsLength = true
-			break
+		if _, ok := columnType.Nullable(); !ok {
+			needCatalog = true
+		}
+		if _, ok := columnType.DefaultValue(); !ok {
+			needCatalog = true
+		}
+		if !textColumn(columnType) {
+			continue
+		}
+		if !usableLength(columnType) {
+			needLength = true
 		}
 	}
-	if !needsLength {
+	if !needLength && !needCatalog {
 		return columnTypes, nil
 	}
 
-	lengths, err := m.characterLengths(table)
-	if err != nil {
-		return columnTypes, nil
+	var (
+		lengths     map[string]int64
+		nullability map[string]bool
+		defaults    map[string]string
+	)
+	if needLength {
+		if lengths, err = m.characterLengths(table); err != nil {
+			return columnTypes, nil
+		}
+	}
+	if needCatalog {
+		if nullability, defaults, err = m.columnCatalog(table); err != nil {
+			return columnTypes, nil
+		}
 	}
 
 	for i, columnType := range columnTypes {
-		if _, ok := columnType.Length(); ok {
-			continue
+		view := columnView{columnMetadata: columnType}
+		if _, ok := columnType.Nullable(); !ok {
+			if nullable, found := nullability[columnType.Name()]; found {
+				view.nullable, view.nullableKnown = nullable, true
+			}
 		}
-		if !isTextBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName()))) {
-			continue
+		if _, ok := columnType.DefaultValue(); !ok {
+			if defaultValue, found := defaults[columnType.Name()]; found {
+				view.defaultValue, view.defaultKnown = defaultValue, true
+			}
 		}
-		if length, ok := lengths[columnType.Name()]; ok {
-			columnTypes[i] = columnLengthView{columnMetadata: columnType, length: length}
+		if textColumn(columnType) {
+			if !usableLength(columnType) {
+				// The catalog answers for a width the driver could not, and the
+				// answer for an unbounded type is "unknown" rather than the
+				// server's sentinel.
+				view.length, view.lengthOK = lengths[columnType.Name()]
+				view.lengthKnown = true
+			}
+		}
+		if view.lengthKnown || view.nullableKnown || view.defaultKnown {
+			columnTypes[i] = view
 		}
 	}
 	return columnTypes, nil
 }
 
+// textColumn reports whether a live column's type carries a character length.
+func textColumn(columnType gorm.ColumnType) bool {
+	return isTextBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName())))
+}
+
+// usableLength reports whether the driver supplied a character width, treating
+// the unbounded sentinel as unusable: the server's "max" is not a width.
+func usableLength(columnType gorm.ColumnType) bool {
+	length, ok := columnType.Length()
+	return ok && length < unboundedCharacterTypmod-characterTypmodHeader
+}
+
 // characterLengths reads the declared character length of every column in a
-// table. atttypmod stores it as a length plus a fixed header, and a value below
-// the header means "no length".
+// table. atttypmod stores it as a length plus a fixed header; characterLength
+// filters out "no length" and the unbounded sentinel.
 func (m Migrator) characterLengths(table string) (map[string]int64, error) {
 	rows, err := m.DB.Raw(`
 SELECT a.attname, a.atttypmod
 FROM pg_attribute AS a
 JOIN pg_class AS t ON t.oid = a.attrelid
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
-WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.atttypmod >= 4`,
+WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.atttypmod > 0`,
 		truncateIdentifier(table)).Rows()
 	if err != nil {
 		return nil, err
@@ -159,12 +257,60 @@ WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.attt
 		if err := rows.Scan(&name, &typmod); err != nil {
 			return nil, err
 		}
-		lengths[name] = typmod - 4
+		if length, ok := characterLength(typmod); ok {
+			lengths[name] = length
+		}
 	}
 	return lengths, rows.Err()
 }
 
-// MigrateColumn normalizes the column view before the generic comparison runs.
+// columnNullability reads every column's nullability from the catalog.
+// columnCatalog reads nullability and default values for every column of a table
+// in one query. A default only enters the map when one is declared, so the
+// caller can tell "no default" from "not read".
+func (m Migrator) columnCatalog(table string) (nullability map[string]bool, defaults map[string]string, err error) {
+	rows, err := m.DB.Raw(`
+SELECT column_name, is_nullable, column_default
+FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = ?`,
+		truncateIdentifier(table)).Rows()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	nullability = make(map[string]bool)
+	defaults = make(map[string]string)
+	for rows.Next() {
+		var (
+			name       string
+			isNullable string
+			defaultVal sql.NullString
+		)
+		if err := rows.Scan(&name, &isNullable, &defaultVal); err != nil {
+			return nil, nil, err
+		}
+		nullability[name] = strings.EqualFold(isNullable, "YES")
+		if defaultVal.Valid {
+			defaults[name] = normalizeDefault(defaultVal.String)
+		}
+	}
+	return nullability, defaults, rows.Err()
+}
+
+// normalizeDefault reduces a catalog default expression to the value a model
+// declares. The server renders it with a type cast ("'alice'::varchar",
+// "'alice'::character varying"), which a model tag never repeats. A cast inside
+// a function call (nextval('x'::regclass)) is part of the expression and stays.
+func normalizeDefault(value string) string {
+	if i := strings.LastIndex(value, "::"); i > 0 && !strings.Contains(value[:i], "(") {
+		value = value[:i]
+	}
+	return strings.Trim(strings.TrimSpace(value), "'\"")
+}
+
+// MigrateColumn normalizes the column view before the generic comparison runs,
+// then applies the model's not-null declaration.
 func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
 	if field.IgnoreMigration {
 		return nil
@@ -183,11 +329,116 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 		name = "timestamptz"
 	}
 
-	return m.Migrator.MigrateColumn(value, field, columnTypeView{
+	if err := m.Migrator.MigrateColumn(value, field, columnTypeView{
 		columnMetadata: columnType,
 		name:           name,
 		useLength:      isTextBase(baseTypeOf(generated)),
+	}); err != nil {
+		return err
+	}
+	return m.migrateColumnNullable(value, field, columnType)
+}
+
+// migrateColumnNullable applies the model's not-null declaration to the live
+// column, in both directions. It runs after the generic comparison because SQL
+// Server mode's ALTER COLUMN … TYPE form drops an existing NOT NULL, and because
+// GORM's own branch can neither add nor reliably remove the constraint.
+func (m Migrator) migrateColumnNullable(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
+	if field.PrimaryKey {
+		return nil
+	}
+	nullable, known := columnType.Nullable()
+	if !known {
+		return nil
+	}
+	// nullable and the model's NOT NULL flag agree only when the column needs the
+	// other state: nullable == field.NotNull means one says "nullable" and the
+	// other says "not null".
+	if nullable == field.NotNull {
+		return m.alterNullability(value, field, field.NotNull)
+	}
+	if !field.NotNull || m.profile.name != sqlserverProfile.name {
+		return nil
+	}
+
+	// The states agree, but the type comparison above may still have run an ALTER
+	// COLUMN … TYPE, which drops the constraint in this mode. Re-read instead of
+	// trusting the state from before the call.
+	current, err := m.columnNullable(value, field)
+	if err != nil || !current {
+		return err
+	}
+	return m.alterNullability(value, field, true)
+}
+
+// alterNullability adds or drops the NOT NULL constraint on one column.
+func (m Migrator) alterNullability(value interface{}, field *schema.Field, notNull bool) error {
+	action := "DROP NOT NULL"
+	if notNull {
+		action = "SET NOT NULL"
+	}
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? "+action,
+			m.CurrentTable(stmt), clause.Column{Name: field.DBName}).Error
 	})
+}
+
+// columnNullable re-reads one column's nullability from the catalog.
+func (m Migrator) columnNullable(value interface{}, field *schema.Field) (bool, error) {
+	var isNullable string
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Raw(`
+SELECT is_nullable FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			truncateIdentifier(stmt.Table), field.DBName).Row().Scan(&isNullable)
+	})
+	return strings.EqualFold(isNullable, "YES"), err
+}
+
+// AlterColumn changes one column's type and default. GORM's generic form puts the
+// whole column definition into the ALTER … TYPE clause, which the server rejects
+// with a syntax error (SQLSTATE 42601) in three of the four modes, so the
+// statements the server accepts are spelled here.
+func (m Migrator) AlterColumn(value interface{}, field string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema == nil {
+			return fmt.Errorf("failed to look up field with name: %s", field)
+		}
+		schemaField := stmt.Schema.LookUpField(field)
+		if schemaField == nil {
+			return fmt.Errorf("failed to look up field with name: %s", field)
+		}
+
+		table := m.CurrentTable(stmt)
+		column := clause.Column{Name: schemaField.DBName}
+		// The type must render inline: a plain string argument would become a
+		// bound parameter, which the server cannot read as a type name.
+		columnType := clause.Expr{SQL: m.DataTypeOf(schemaField)}
+		if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? TYPE ?",
+			table, column, columnType).Error; err != nil {
+			return err
+		}
+		if defaultValue := m.defaultClause(schemaField); defaultValue != "" {
+			return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? SET DEFAULT "+defaultValue,
+				table, column).Error
+		}
+		return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? DROP DEFAULT", table, column).Error
+	})
+}
+
+// defaultClause renders a field's declared default the way CreateTable does, or
+// "" when the model declares none.
+func (m Migrator) defaultClause(field *schema.Field) string {
+	if !field.HasDefaultValue || field.DefaultValue == "(-)" ||
+		strings.EqualFold(field.DefaultValue, "NULL") {
+		return ""
+	}
+	if field.DefaultValueInterface != nil {
+		stmt := &gorm.Statement{Vars: []interface{}{field.DefaultValueInterface}}
+		m.BindVarTo(stmt, stmt, field.DefaultValueInterface)
+		return m.Explain(stmt.SQL.String(), field.DefaultValueInterface)
+	}
+	return field.DefaultValue
 }
 
 // baseTypeOf cuts a generated type at its first modifier, so "varchar(50)",

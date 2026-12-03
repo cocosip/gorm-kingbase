@@ -31,7 +31,20 @@ to reject the year-10000 wall clock a UTC+8 session renders for the last instant
 elsewhere. `Test*TypeBoundaries` now round-trips `9999-12-31T23:59:59.999999Z` and
 `Test*WithoutReturning` asserts the captured key in every mode. A third gap, SQL Server mode's unreported
 character length, is closed here instead: `Migrator.ColumnTypes` reads `pg_attribute.atttypmod` for
-columns the driver leaves lengthless, so a `size:` change is applied in every mode.
+columns the driver leaves lengthless, so a `size:` change is applied in every mode, and reports the
+mode's `nvarchar(max)` sentinel as unknown rather than as a 536,870,908-character width. The same
+override closes a fourth gap the driver cannot: a `RowDescription` has no nullability, so
+`ColumnTypes` reads `information_schema.columns.is_nullable` and `MigrateColumn` emits
+`SET`/`DROP NOT NULL` itself — GORM's own branch spells `ALTER COLUMN … TYPE`, which changes no
+constraint and is a syntax error with `NOT NULL` in three modes. `Test*MigrationConflicts` asserts both
+directions and that a repeated `AutoMigrate` stays silent; `Test*WithoutReturning` now also pins that a
+batch create without `RETURNING` fails closed instead of writing keyless rows.
+A fifth gap turned up while testing the fourth: GORM's generic `AlterColumn` puts the full column
+definition into `ALTER … TYPE`, so **any** model carrying a `default:` tag failed its second
+`AutoMigrate` (`SQLSTATE 42601`) in all four modes, and so did a not-null column whose width changed.
+`ColumnTypes` now reports the catalog default and the dialect's `AlterColumn` emits `TYPE`,
+`SET`/`DROP DEFAULT`; `Test*MigrationConflicts` walks a default from `alice` to `bob` to none and pins
+that a repeated run issues no `ALTER`.
 
 Live acceptance changed four planned decisions, each because the server contradicted an assumption:
 
@@ -213,8 +226,6 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 All tasks are complete: the four modes, the matrix runner, the extension bridge and the release
 paperwork each carry a live or offline acceptance record in their row.
-
-
 
 
 

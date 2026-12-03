@@ -42,7 +42,7 @@ carried here.
 | Integer edges, year 1/9999, exact decimal into `string` | ✅ | ✅ | ✅ | ✅ | `Test*TypeBoundaries` |
 | 63-byte identifier truncation | ✅ | ✅ | ✅ | ✅ | `Test*NamingAndOptions`: the catalog keeps the truncated name and `HasTable` agrees |
 | `DefaultStringSize`, `DisableDatetimePrecision` | ✅ | ✅ | ✅ | ✅ | `Test*NamingAndOptions` asserts the generated DDL |
-| Migration conflicts: wider column, view/table name clash, rename onto a table | ✅ | ✅ | ✅ | ✅ | `Test*MigrationConflicts` |
+| Migration conflicts: wider column, `not null` change, default change, view/table name clash, rename onto a table | ✅ | ✅ | ✅ | ✅ | `Test*MigrationConflicts`: the size change, `SET`/`DROP NOT NULL` and `SET`/`DROP DEFAULT` are applied once, then a repeated `AutoMigrate` issues no `ALTER` |
 | `WithoutReturning` insert | ✅ | ✅ | ✅ | ✅ | `Test*WithoutReturning`: no statement carries `RETURNING`, and `get_last_insert_id` recovers the key in every mode |
 | Index tags in `CreateTable` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` plus `Test*Associations` (the soft-delete index) |
 | Migrator surface: `GetTables`, `TableType`, views, constraints, column DDL, rename | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` |
@@ -89,9 +89,25 @@ Each row was reproduced live; the "cause" column says who owns the behavior.
 Two gaps that belonged to go-kingbase are closed in **v0.1.2** and are no longer limitations: the driver
 now captures a generated key in every mode (`WithoutReturning` recovers it with `get_last_insert_id`),
 and it decodes the year-10000 wall clock a UTC+8 session renders for the last instant of 9999.
-`Test*WithoutReturning` and `Test*TypeBoundaries` pin both. SQL Server mode's unreported character length
-is closed here as well: the migrator reads `pg_attribute.atttypmod` for columns the driver leaves
-lengthless, so a `size:` change is applied in that mode too (`varchar(20)` → `nvarchar(60)` verified).
+`Test*WithoutReturning` and `Test*TypeBoundaries` pin both.
+
+Two more gaps are in what a `RowDescription` can carry, and the dialect answers both from the catalog:
+
+- **Character length in SQL Server mode.** The driver reports no length for `nvarchar`/`varchar`/`char`
+  (their catalog identity is `sys.nvarchar`, `sys.varcharbyte`, `sys.bpcharbyte`), so `ColumnTypes` reads
+  `pg_attribute.atttypmod` for those columns. This mode encodes `nvarchar(max)` as a sentinel typmod
+  (`0x20000000`), not as -1: the sentinel is reported as unknown, never as a width, so a migration cannot
+  "size" an unbounded column. A go-kingbase fix that reports the `sys` families is in flight; the
+  `atttypmod` read goes quiet on its own once the driver answers, and can then be deleted.
+- **Nullability.** No `RowDescription` carries it, so the driver reports "unknown" in every mode (by
+  design). `ColumnTypes` reads `information_schema.columns.is_nullable` and `MigrateColumn` emits
+  `SET NOT NULL` / `DROP NOT NULL` itself: GORM's own branch can only spell `ALTER COLUMN … TYPE`, which
+  cannot change a constraint, and which is a syntax error with `NOT NULL` in `pg`/`oracle`/`mysql`.
+  A `not null` tag is therefore applied to, and removed from, an existing column.
+- **Default values.** `ColumnTypes` reads `information_schema.columns.column_default` (the server's
+  `'alice'::varchar` cast is stripped) and the `AlterColumn` override emits `SET DEFAULT` / `DROP
+  DEFAULT`. Without it, GORM's generic form would put `DEFAULT` inside the `ALTER … TYPE` clause and fail
+  with `SQLSTATE 42601` the moment a model carried a `default:` tag.
 
 Notes on forms that were **rejected** or avoided:
 
@@ -146,16 +162,20 @@ Verified in all four modes: `CREATE TABLE`, `ALTER TABLE … ADD <col> <type>` (
 without the `COLUMN` keyword; SQL Server mode rejects `ADD COLUMN`), `ALTER TABLE … DROP COLUMN`,
 `ALTER TABLE … ALTER COLUMN <col> TYPE <type>`, `ALTER TABLE … RENAME COLUMN`, `ALTER TABLE … ADD/DROP
 CONSTRAINT`, `COMMENT ON COLUMN`, `CREATE [UNIQUE] INDEX`, `ALTER INDEX … RENAME TO`, `DROP INDEX [IF
-EXISTS]`, `ALTER TABLE … RENAME TO`.
+EXISTS]`, `ALTER TABLE … RENAME TO`, and `ALTER TABLE … ALTER COLUMN <col> SET/DROP NOT NULL` or
+`SET/DROP DEFAULT`.
 
 `information_schema.tables/columns/table_constraints`, `pg_indexes` and the `pg_index`/`pg_attribute`
-joins all resolve in every mode, so the migrator has no per-mode catalog branch.
+joins all resolve in every mode, so the migrator has no per-mode catalog branch. The facts a
+`RowDescription` cannot answer — SQL Server mode's character length, every mode's nullability, and the
+default value — come from `pg_attribute.atttypmod`, `information_schema.columns.is_nullable` and
+`information_schema.columns.column_default` instead.
 
 ## Known limitations
 
-- **Character length comes from `pg_attribute` when the driver reports none.** SQL Server mode leaves
-  `nvarchar`/`varchar` lengthless in its column metadata, so the migrator reads `atttypmod` for those
-  columns. A `size:` change is therefore applied in all four modes (verified: `varchar(20)` →
+- **`nvarchar(max)` reports no length, by design.** The mode stores it as a sentinel typmod rather than
+  as a declared width, and the dialect reports it as unknown so no migration tries to size an unbounded
+  column. A `size:` change on a bounded column is applied in all four modes (verified: `varchar(20)` →
   `nvarchar(60)`, and `varchar(50)` → `varchar(120)` elsewhere).
 - **AutoMigrate leaves a zone-less time column alone.** A legacy `timestamp`/`datetime` column cannot be
   converted in place: the server rejects the implicit cast (`SQLSTATE 42804`), and converting it means
@@ -168,8 +188,10 @@ joins all resolve in every mode, so the migrator has no per-mode catalog branch.
 - **No built-in type catalog for arrays or named types.** An array column needs an explicit `type:` tag;
   AutoMigrate never creates arrays, named types or extensions.
 - **`WithoutReturning` relies on the driver's opt-in `LastInsertId`** (`get_last_insert_id=true`), which
-  recovers a key in every mode but cannot populate batch inserts. `RETURNING` is verified in every mode,
-  so this is an escape hatch for proxies, not a mode requirement.
+  recovers one generated key per statement in every mode. A batch create therefore fails closed with the
+  driver's typed error and GORM rolls the statement back, rather than writing rows without keys;
+  `Test*WithoutReturning` asserts the row count is unchanged. `RETURNING` is verified in every mode, so
+  this is an escape hatch for proxies, not a mode requirement.
 
 ## Re-validation
 
@@ -181,4 +203,3 @@ KINGBASE_ORACLE_DSN=...    go test -tags=integration ./tests/integration -run Or
 KINGBASE_MYSQL_DSN=...     go test -tags=integration ./tests/integration -run MySQL -count=1
 KINGBASE_SQLSERVER_DSN=... go test -tags=integration ./tests/integration -run SQLServer -count=1
 ```
-

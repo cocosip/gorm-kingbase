@@ -836,6 +836,50 @@ func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want in
 	t.Fatalf("column %s missing", column)
 }
 
+func assertNullable(t *testing.T, db *gorm.DB, table, column string, want bool) {
+	t.Helper()
+	types, err := db.Migrator().ColumnTypes(table)
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	for _, columnType := range types {
+		if columnType.Name() != column {
+			continue
+		}
+		nullable, ok := columnType.Nullable()
+		if !ok || nullable != want {
+			t.Fatalf("column %s nullable = %v (ok=%v), want %v", column, nullable, ok, want)
+		}
+		return
+	}
+	t.Fatalf("column %s missing", column)
+}
+
+func assertDefault(t *testing.T, db *gorm.DB, table, column, want string) {
+	t.Helper()
+	types, err := db.Migrator().ColumnTypes(table)
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	for _, columnType := range types {
+		if columnType.Name() != column {
+			continue
+		}
+		value, ok := columnType.DefaultValue()
+		if want == "" {
+			if ok {
+				t.Fatalf("column %s default = %q, want none", column, value)
+			}
+			return
+		}
+		if !ok || value != want {
+			t.Fatalf("column %s default = %q (ok=%v), want %q", column, value, ok, want)
+		}
+		return
+	}
+	t.Fatalf("column %s missing", column)
+}
+
 // openConfig opens a second pool with dialector options and a GORM config, and
 // closes it when the test ends.
 func openConfig(t *testing.T, env string, configure func(*kingbase.Config), gormConfig gorm.Config) *gorm.DB {
@@ -1069,6 +1113,18 @@ func runWithoutReturning(t *testing.T, env string) {
 	var captured kbNoReturning
 	if err := db.First(&captured, generated.ID).Error; err != nil {
 		t.Fatalf("First with the captured key: %v", err)
+	}
+
+	// The capture handles one generated key per statement, so a batch create fails
+	// closed: GORM reports the driver's error and rolls the whole statement back.
+	before := countRows(t, db, noReturningTable, "1 = 1")
+	batch := []kbNoReturning{{Name: "batch-a"}, {Name: "batch-b"}}
+	batchErr := db.Create(&batch).Error
+	if batchErr == nil || !strings.Contains(batchErr.Error(), "LastInsertId is unavailable") {
+		t.Fatalf("batch Create error = %v, want the LastInsertId error", batchErr)
+	}
+	if after := countRows(t, db, noReturningTable, "1 = 1"); after != before {
+		t.Fatalf("rows = %d after the failed batch, want the %d from before it", after, before)
 	}
 
 	// Without the capture no key can be read, so GORM fails the create and its
@@ -1540,9 +1596,38 @@ type kbConflictBig struct {
 
 func (kbConflictBig) TableName() string { return conflictTable }
 
-// runMigrationConflicts pins the failure modes a migration can hit: a wider column
-// is applied once and is then stable, a view cannot take a table's name, and a
-// rename onto an existing table is refused.
+type kbConflictNotNull struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:60;not null"`
+}
+
+func (kbConflictNotNull) TableName() string { return conflictTable }
+
+type kbConflictNotNullBig struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:80;not null"`
+}
+
+func (kbConflictNotNullBig) TableName() string { return conflictTable }
+
+type kbConflictDefault struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:60;default:alice"`
+}
+
+func (kbConflictDefault) TableName() string { return conflictTable }
+
+type kbConflictDefaultChanged struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:60;default:bob"`
+}
+
+func (kbConflictDefaultChanged) TableName() string { return conflictTable }
+
+// runMigrationConflicts pins what a migration must get right on an existing table:
+// a wider column, a not-null change and a default change are applied once and then
+// stable, a view cannot take a table's name, and a rename onto an existing table
+// is refused.
 func runMigrationConflicts(t *testing.T, env string) {
 	t.Helper()
 	db := open(t, env)
@@ -1573,6 +1658,51 @@ func runMigrationConflicts(t *testing.T, env string) {
 			t.Fatalf("repeated AutoMigrate issued %q", stmt)
 		}
 	}
+
+	// Nullability is applied in both directions. The driver's result metadata has
+	// none (a RowDescription cannot), so ColumnTypes reads information_schema and
+	// MigrateColumn emits SET/DROP NOT NULL itself.
+	if err := db.AutoMigrate(&kbConflictNotNull{}); err != nil {
+		t.Fatalf("AutoMigrate the not-null model: %v", err)
+	}
+	assertNullable(t, db, conflictTable, "name", false)
+	if err := db.AutoMigrate(&kbConflictBig{}); err != nil {
+		t.Fatalf("AutoMigrate the nullable model: %v", err)
+	}
+	assertNullable(t, db, conflictTable, "name", true)
+	// A width change on a NOT NULL column must keep the constraint. SQL Server
+	// mode's ALTER COLUMN … TYPE drops it, so the migrator re-reads and restores it.
+	if err := db.AutoMigrate(&kbConflictNotNullBig{}); err != nil {
+		t.Fatalf("AutoMigrate the wider not-null model: %v", err)
+	}
+	assertColumnLength(t, db, conflictTable, "name", 80)
+	assertNullable(t, db, conflictTable, "name", false)
+
+	// Defaults are applied, changed and removed, each step stable. The driver
+	// cannot report a default either, so ColumnTypes reads the catalog and
+	// AlterColumn spells SET/DROP DEFAULT itself.
+	if err := db.AutoMigrate(&kbConflictDefault{}); err != nil {
+		t.Fatalf("AutoMigrate the default model: %v", err)
+	}
+	assertDefault(t, db, conflictTable, "name", "alice")
+	if err := db.AutoMigrate(&kbConflictDefaultChanged{}); err != nil {
+		t.Fatalf("AutoMigrate the changed-default model: %v", err)
+	}
+	assertDefault(t, db, conflictTable, "name", "bob")
+	defaultRecorder := &sqlRecorder{}
+	defaultStable := openConfig(t, env, nil, gorm.Config{Logger: defaultRecorder})
+	if err := defaultStable.AutoMigrate(&kbConflictDefaultChanged{}); err != nil {
+		t.Fatalf("repeated AutoMigrate with a default: %v", err)
+	}
+	for _, stmt := range defaultRecorder.stmts {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "ALTER") {
+			t.Fatalf("repeated AutoMigrate with a default issued %q", stmt)
+		}
+	}
+	if err := db.AutoMigrate(&kbConflictBig{}); err != nil {
+		t.Fatalf("AutoMigrate the model without a default: %v", err)
+	}
+	assertDefault(t, db, conflictTable, "name", "")
 
 	viewErr := db.Migrator().CreateView(conflictTable, gorm.ViewOption{
 		Query: db.Model(&kbConflictBig{}).Select("id, name"),
