@@ -107,7 +107,9 @@ Two more gaps are in what a `RowDescription` can carry, and the dialect answers 
 - **Default values.** `ColumnTypes` reads `information_schema.columns.column_default` (the server's
   `'alice'::varchar` cast is stripped) and the `AlterColumn` override emits `SET DEFAULT` / `DROP
   DEFAULT`. Without it, GORM's generic form would put `DEFAULT` inside the `ALTER … TYPE` clause and fail
-  with `SQLSTATE 42601` the moment a model carried a `default:` tag.
+  with `SQLSTATE 42601` the moment a model carried a `default:` tag. The default is cleared **before** the
+  type change: SQL Server mode revalidates it against the new type, and a `bit` column above a boolean
+  default rejects `ALTER COLUMN … TYPE bit` (`SQLSTATE 42804`) otherwise.
 
 Notes on forms that were **rejected** or avoided:
 

@@ -44,7 +44,11 @@ definition into `ALTER … TYPE`, so **any** model carrying a `default:` tag fai
 `AutoMigrate` (`SQLSTATE 42601`) in all four modes, and so did a not-null column whose width changed.
 `ColumnTypes` now reports the catalog default and the dialect's `AlterColumn` emits `TYPE`,
 `SET`/`DROP DEFAULT`; `Test*MigrationConflicts` walks a default from `alice` to `bob` to none and pins
-that a repeated run issues no `ALTER`.
+that a repeated run issues no `ALTER`, for a string, an `int` and a `bool`. The `bool` case exposed one
+more mode quirk: SQL Server mode revalidates an existing default against the new type, so a `bit` column
+carrying a boolean default rejects `ALTER COLUMN … TYPE bit`; the default is therefore cleared before
+the type change. `Test*TypeBoundaries` also pins that the mode's `nvarchar(max)` sentinel stays
+lengthless.
 
 Live acceptance changed four planned decisions, each because the server contradicted an assumption:
 
@@ -226,7 +230,6 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 All tasks are complete: the four modes, the matrix runner, the extension bridge and the release
 paperwork each carry a live or offline acceptance record in their row.
-
 
 
 

@@ -411,6 +411,13 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 
 		table := m.CurrentTable(stmt)
 		column := clause.Column{Name: schemaField.DBName}
+		// The server revalidates a column's existing default against the new type,
+		// and a mode-specific pair (the bit column above a boolean default) makes
+		// that impossible, so the default is cleared first and set again below.
+		if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? DROP DEFAULT",
+			table, column).Error; err != nil {
+			return err
+		}
 		// The type must render inline: a plain string argument would become a
 		// bound parameter, which the server cannot read as a type name.
 		columnType := clause.Expr{SQL: m.DataTypeOf(schemaField)}
@@ -422,7 +429,7 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 			return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? SET DEFAULT "+defaultValue,
 				table, column).Error
 		}
-		return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? DROP DEFAULT", table, column).Error
+		return nil
 	})
 }
 

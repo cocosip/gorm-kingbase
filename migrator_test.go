@@ -1,11 +1,13 @@
 package kingbase
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 
 	kdriver "github.com/cocosip/go-kingbase"
 	"gorm.io/gorm"
+	"gorm.io/gorm/migrator"
 )
 
 // openExecuting opens a gorm DB whose pool records every executed statement, so
@@ -225,5 +227,66 @@ func TestRenameIndexSQL(t *testing.T) {
 	sql := pool.queries[0]
 	if !strings.Contains(sql, `ALTER INDEX "idx_old" RENAME TO "idx_new"`) {
 		t.Fatalf("RENAME INDEX SQL = %q", sql)
+	}
+}
+
+func TestUsableLengthRejectsUnboundedSentinel(t *testing.T) {
+	cases := []struct {
+		name   string
+		length int64
+		ok     bool
+		want   bool
+	}{
+		{"declared width", 60, true, true},
+		{"unbounded sentinel", 536870908, true, false},
+		{"reported unknown", 0, false, false},
+	}
+	for _, testCase := range cases {
+		columnType := migrator.ColumnType{
+			NameValue:     sql.NullString{String: "name", Valid: true},
+			DataTypeValue: sql.NullString{String: "NVARCHAR", Valid: true},
+			LengthValue:   sql.NullInt64{Int64: testCase.length, Valid: testCase.ok},
+		}
+		if got := usableLength(columnType); got != testCase.want {
+			t.Errorf("%s: usableLength = %v, want %v", testCase.name, got, testCase.want)
+		}
+	}
+}
+
+func TestCharacterLengthFiltersSentinels(t *testing.T) {
+	cases := []struct {
+		name   string
+		typmod int64
+		want   int64
+		ok     bool
+	}{
+		{"declared width", 64, 60, true},
+		{"zero width", characterTypmodHeader, 0, true},
+		{"below the header", characterTypmodHeader - 1, 0, false},
+		{"unbounded sentinel", unboundedCharacterTypmod, 0, false},
+		{"above the sentinel", unboundedCharacterTypmod + 1, 0, false},
+	}
+	for _, testCase := range cases {
+		length, ok := characterLength(testCase.typmod)
+		if length != testCase.want || ok != testCase.ok {
+			t.Errorf("%s: characterLength(%d) = %d, %v, want %d, %v",
+				testCase.name, testCase.typmod, length, ok, testCase.want, testCase.ok)
+		}
+	}
+}
+
+func TestNormalizeDefaultStripsOnlyTopLevelCasts(t *testing.T) {
+	cases := map[string]string{
+		"'alice'::character varying":  "alice",
+		"'alice'::varchar(5)":         "alice",
+		"7":                           "7",
+		"true":                        "true",
+		"CURRENT_TIMESTAMP":           "CURRENT_TIMESTAMP",
+		"nextval('kb_seq'::regclass)": "nextval('kb_seq'::regclass)",
+	}
+	for value, want := range cases {
+		if got := normalizeDefault(value); got != want {
+			t.Errorf("normalizeDefault(%q) = %q, want %q", value, got, want)
+		}
 	}
 }

@@ -836,6 +836,13 @@ func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want in
 	t.Fatalf("column %s missing", column)
 }
 
+func modeOf(db *gorm.DB) kdriver.CompatibilityMode {
+	if d, ok := db.Dialector.(*kingbase.Dialector); ok {
+		return d.Mode()
+	}
+	return kdriver.ModeAuto
+}
+
 func assertNullable(t *testing.T, db *gorm.DB, table, column string, want bool) {
 	t.Helper()
 	types, err := db.Migrator().ColumnTypes(table)
@@ -1328,6 +1335,31 @@ func runTypeBoundaries(t *testing.T, env string) {
 	if loaded.Amount != amount {
 		t.Fatalf("Amount = %q, want %q", loaded.Amount, amount)
 	}
+
+	// The SQL Server mode encodes nvarchar(max) as a sentinel typmod, not as -1.
+	// The column must stay lengthless through the dialect's view, or a migration
+	// would try to size an unbounded column.
+	if modeOf(db) == kdriver.ModeSQLServer {
+		const unboundedTable = "kb_it_unbounded"
+		dropUnbounded := func() { _ = db.Migrator().DropTable(unboundedTable) }
+		dropUnbounded()
+		t.Cleanup(dropUnbounded)
+		if err := db.Exec("CREATE TABLE " + unboundedTable + " (id bigint, body nvarchar(max))").Error; err != nil {
+			t.Fatalf("create an unbounded column: %v", err)
+		}
+		unboundedTypes, err := db.Migrator().ColumnTypes(unboundedTable)
+		if err != nil {
+			t.Fatalf("ColumnTypes for an unbounded column: %v", err)
+		}
+		for _, columnType := range unboundedTypes {
+			if columnType.Name() != "body" {
+				continue
+			}
+			if length, ok := columnType.Length(); ok {
+				t.Fatalf("nvarchar(max) length = %d, want unknown", length)
+			}
+		}
+	}
 }
 
 // kbLongName names its table with more than the 63 bytes the server keeps, so the
@@ -1611,15 +1643,19 @@ type kbConflictNotNullBig struct {
 func (kbConflictNotNullBig) TableName() string { return conflictTable }
 
 type kbConflictDefault struct {
-	ID   uint64 `gorm:"primaryKey"`
-	Name string `gorm:"size:60;default:alice"`
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:60;default:alice"`
+	Count int    `gorm:"default:7"`
+	On    bool   `gorm:"default:true"`
 }
 
 func (kbConflictDefault) TableName() string { return conflictTable }
 
 type kbConflictDefaultChanged struct {
-	ID   uint64 `gorm:"primaryKey"`
-	Name string `gorm:"size:60;default:bob"`
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:60;default:bob"`
+	Count int    `gorm:"default:9"`
+	On    bool   `gorm:"default:false"`
 }
 
 func (kbConflictDefaultChanged) TableName() string { return conflictTable }
@@ -1685,10 +1721,14 @@ func runMigrationConflicts(t *testing.T, env string) {
 		t.Fatalf("AutoMigrate the default model: %v", err)
 	}
 	assertDefault(t, db, conflictTable, "name", "alice")
+	assertDefault(t, db, conflictTable, "count", "7")
+	assertDefault(t, db, conflictTable, "on", "true")
 	if err := db.AutoMigrate(&kbConflictDefaultChanged{}); err != nil {
 		t.Fatalf("AutoMigrate the changed-default model: %v", err)
 	}
 	assertDefault(t, db, conflictTable, "name", "bob")
+	assertDefault(t, db, conflictTable, "count", "9")
+	assertDefault(t, db, conflictTable, "on", "false")
 	defaultRecorder := &sqlRecorder{}
 	defaultStable := openConfig(t, env, nil, gorm.Config{Logger: defaultRecorder})
 	if err := defaultStable.AutoMigrate(&kbConflictDefaultChanged{}); err != nil {
