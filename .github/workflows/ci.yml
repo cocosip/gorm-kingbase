@@ -47,12 +47,14 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: go test -tags=integration ./... -run '^$' -timeout 1m
       - name: Unit tests without CGO
-        run: go test ./... -count=1 -timeout 5m
+        # Only the library has unit tests: cmd/gorm-kbtest is a live-server
+        # entry point whose cases need DSNs, so it is built, never tested.
+        run: go test . -count=1 -timeout 5m
         env:
           CGO_ENABLED: '0'
       - name: Race tests with coverage
         if: matrix.os == 'ubuntu-latest'
-        run: go test -race -coverprofile=coverage.out -covermode=atomic ./... -count=1 -timeout 5m
+        run: go test -race -coverprofile=coverage.out -covermode=atomic . -count=1 -timeout 5m
       - name: Upload coverage
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v7

@@ -182,6 +182,27 @@ func TestDataTypeOfPrecedence(t *testing.T) {
 	if got := dialector.DataTypeOf(&custom); got != "jsonb" {
 		t.Fatalf("type tag must pass through, got %q", got)
 	}
+
+	// A tag naming a logical type is not a SQL type: it still goes through the
+	// mode's table, so the same model maps correctly in every mode.
+	_, plain := openOffline(t, offlineConfig())
+	logical := schema.Field{DataType: schema.String, TagSettings: map[string]string{"TYPE": "string"}}
+	if got := plain.DataTypeOf(&logical); got != "text" {
+		t.Fatalf("logical type tag must map through the mode table, got %q", got)
+	}
+}
+
+func TestIsLogicalType(t *testing.T) {
+	for _, tag := range []string{"bool", "int", "uint", "float", "string", "time", "bytes", "STRING", "Bool"} {
+		if !isLogicalType(tag) {
+			t.Errorf("isLogicalType(%q) = false, want true", tag)
+		}
+	}
+	for _, tag := range []string{"jsonb", "bigint", "varchar(50)", ""} {
+		if isLogicalType(tag) {
+			t.Errorf("isLogicalType(%q) = true, want false", tag)
+		}
+	}
 }
 
 // TestDataTypeOfParsedModel checks the mapping through a parsed schema, so the

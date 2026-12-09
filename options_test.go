@@ -139,6 +139,31 @@ func TestWithConnRejectsMissingPool(t *testing.T) {
 	}); !errors.Is(err, ErrNoConnection) {
 		t.Fatalf("nil pool error = %v, want ErrNoConnection", err)
 	}
+
+	// A statement that was never bound to a connection has no pool either.
+	if _, err := WithConn(&gorm.DB{}, func(context.Context, *sql.Conn) (int, error) {
+		return 0, nil
+	}); !errors.Is(err, ErrNoConnection) {
+		t.Fatalf("missing statement error = %v, want ErrNoConnection", err)
+	}
+}
+
+func TestWithConnFallsBackToBackgroundContext(t *testing.T) {
+	db := openWithPool(t, fakeSQLDB(t))
+	db.Statement.Context = nil
+
+	got, err := WithConn(db, func(ctx context.Context, _ *sql.Conn) (string, error) {
+		if ctx == nil {
+			t.Error("WithConn passed a nil context to the handle")
+		}
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatalf("WithConn: %v", err)
+	}
+	if got != "ok" {
+		t.Fatalf("WithConn value = %q, want ok", got)
+	}
 }
 
 func TestWithConnRejectsUnsupportedPool(t *testing.T) {

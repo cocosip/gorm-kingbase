@@ -1,9 +1,12 @@
 package kingbase
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	kdriver "github.com/cocosip/go-kingbase"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -19,6 +22,9 @@ func TestQuoteTo(t *testing.T) {
 		{"", ``},
 		{`weird"name`, `"weird""name"`},
 		{`"already_quoted"`, `"already_quoted"`},
+		// A doubled quote inside a quoted name is its escape form, so the name is
+		// already quoted and passed through untouched.
+		{`"a""b"`, `"a""b"`},
 		{"`backtick`", "`backtick`"},
 		{"[bracket]", "[bracket]"},
 		// A pre-quoted segment that is not well formed falls back to escaping, so
@@ -33,6 +39,28 @@ func TestQuoteTo(t *testing.T) {
 		dialector.QuoteTo(&b, tc.in)
 		if got := b.String(); got != tc.want {
 			t.Errorf("QuoteTo(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestIsQuotedIdentifier(t *testing.T) {
+	cases := map[string]bool{
+		`"users"`: true,
+		`"a""b"`:  true,
+		"`users`": true,
+		"`a``b`":  true,
+		"[users]": true,
+		"[a]]b]":  true,
+		`"a"b"`:   false,
+		"`a`b`":   false,
+		"[a]b]":   false,
+		`users`:   false,
+		`"`:       false,
+		`""`:      true,
+	}
+	for name, want := range cases {
+		if got := isQuotedIdentifier(name); got != want {
+			t.Errorf("isQuotedIdentifier(%q) = %v, want %v", name, got, want)
 		}
 	}
 }
@@ -68,5 +96,51 @@ func TestExplainRendersQuestionMarks(t *testing.T) {
 	}
 	if strings.Contains(got, "?") {
 		t.Fatalf("Explain = %q, want no placeholders left", got)
+	}
+}
+
+func TestSavePointAndRollbackToSQL(t *testing.T) {
+	cfg := recordingConfig()
+	db, pool := openExecuting(t, cfg)
+	dialector := &Dialector{Config: &cfg}
+
+	if err := dialector.SavePoint(db, "sp_one"); err != nil {
+		t.Fatalf("SavePoint: %v", err)
+	}
+	if err := dialector.RollbackTo(db, "sp_one"); err != nil {
+		t.Fatalf("RollbackTo: %v", err)
+	}
+
+	queries := strings.Join(pool.queries, "\n")
+	for _, want := range []string{`SAVEPOINT "sp_one"`, `ROLLBACK TO SAVEPOINT "sp_one"`} {
+		if !strings.Contains(queries, want) {
+			t.Fatalf("no %q in:\n%s", want, queries)
+		}
+	}
+}
+
+func TestSavePointHelpersPropagateError(t *testing.T) {
+	// The savepoint helpers are called with the transaction's DB, which is the
+	// only form where gorm reports the statement's error back on it.
+	pool := &scriptedPool{answers: []scriptedAnswer{{
+		match: "SAVEPOINT",
+		err:   errors.New("exec failed"),
+	}}}
+	db := openScripted(t, pool, kdriver.ModePG)
+	dialector := &Dialector{Config: &Config{}}
+
+	calls := map[string]func(*gorm.DB) error{
+		"SavePoint":  func(tx *gorm.DB) error { return dialector.SavePoint(tx, "sp_one") },
+		"RollbackTo": func(tx *gorm.DB) error { return dialector.RollbackTo(tx, "sp_one") },
+	}
+	for name, call := range calls {
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatalf("%s: Begin: %v", name, tx.Error)
+		}
+		if err := call(tx); err == nil {
+			t.Fatalf("%s swallowed the exec error", name)
+		}
+		_ = tx.Rollback()
 	}
 }
