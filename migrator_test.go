@@ -88,15 +88,15 @@ func TestBaseTypeOf(t *testing.T) {
 	}
 }
 
-func TestIsTextBase(t *testing.T) {
-	for _, text := range []string{"varchar", "char", "text"} {
-		if !isTextBase(text) {
-			t.Errorf("isTextBase(%q) = false, want true", text)
+func TestIsLengthBase(t *testing.T) {
+	for _, length := range []string{"varchar", "varchar2", "nvarchar", "char", "nchar", "bpchar", "text", "varbinary", "blob", "bytea"} {
+		if !isLengthBase(length) {
+			t.Errorf("isLengthBase(%q) = false, want true", length)
 		}
 	}
-	for _, other := range []string{"bigint", "numeric", "timestamptz", "bytea", "boolean"} {
-		if isTextBase(other) {
-			t.Errorf("isTextBase(%q) = true, want false", other)
+	for _, other := range []string{"bigint", "numeric", "timestamptz", "boolean", "jsonb"} {
+		if isLengthBase(other) {
+			t.Errorf("isLengthBase(%q) = true, want false", other)
 		}
 	}
 }

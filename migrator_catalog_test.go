@@ -40,6 +40,45 @@ type defaultUser struct {
 
 func (defaultUser) TableName() string { return "default_users" }
 
+// binaryUser exercises a declared byte width: the driver reports no length for a
+// binary column, so the catalog answer is what makes a size change visible.
+type binaryUser struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Blob []byte `gorm:"size:16"`
+}
+
+func (binaryUser) TableName() string { return "binary_users" }
+
+// commentedUser exercises the column-comment forms CreateTable, AddColumn and
+// MigrateColumn emit.
+type commentedUser struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:50;comment:display name"`
+}
+
+func (commentedUser) TableName() string { return "commented_users" }
+
+// uniqueUser carries the unique declaration MigrateColumnUnique creates.
+type uniqueUser struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Email string `gorm:"size:80;unique"`
+}
+
+func (uniqueUser) TableName() string { return "unique_users" }
+
+// indexOptionsUser carries every index-tag option the generic CreateIndex cannot
+// spell.
+type indexOptionsUser struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:50;index:idx_plain"`
+	Tag   string `gorm:"size:50;index:idx_unique,unique,type:gin,where:tag <> ''"`
+	Note  string `gorm:"size:50;index:idx_commented,comment:index comment"`
+	Email string `gorm:"size:80;index:idx_concurrent,option:CONCURRENTLY"`
+	Extra string `gorm:"size:50;index:idx_option,option:WITH (fillfactor=70)"`
+}
+
+func (indexOptionsUser) TableName() string { return "index_options_users" }
+
 // columnTypesAnswer is the SELECT * FROM <table> answer GORM's generic ColumnTypes
 // issues. The metadata is deliberately incomplete where a real driver is: no
 // length for text, no nullability and no default, so the catalog fills them in.
@@ -973,15 +1012,22 @@ func TestGetIndexesPropagatesErrors(t *testing.T) {
 }
 
 func TestTableTypeReadsCatalog(t *testing.T) {
-	pool := &scriptedPool{answers: []scriptedAnswer{{
-		match: "SELECT table_schema, table_name, table_type",
-		columns: []scriptedColumn{
-			{name: "table_schema", typeName: "name"},
-			{name: "table_name", typeName: "name"},
-			{name: "table_type", typeName: "text"},
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		{
+			match: "SELECT table_schema, table_name, table_type",
+			columns: []scriptedColumn{
+				{name: "table_schema", typeName: "name"},
+				{name: "table_name", typeName: "name"},
+				{name: "table_type", typeName: "text"},
+			},
+			rows: [][]driver.Value{{"public", "catalog_users", "BASE TABLE"}},
 		},
-		rows: [][]driver.Value{{"public", "catalog_users", "BASE TABLE"}},
-	}}}
+		{
+			match:   "SELECT obj_description(t.oid, 'pg_class')",
+			columns: []scriptedColumn{{name: "obj_description", typeName: "text"}},
+			rows:    [][]driver.Value{{"the user catalog"}},
+		},
+	}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
 	tableType, err := migrator.TableType(&catalogUser{})
@@ -990,6 +1036,9 @@ func TestTableTypeReadsCatalog(t *testing.T) {
 	}
 	if tableType.Schema() != "public" || tableType.Name() != "catalog_users" || tableType.Type() != "BASE TABLE" {
 		t.Fatalf("TableType = %v/%v/%v", tableType.Schema(), tableType.Name(), tableType.Type())
+	}
+	if comment, ok := tableType.Comment(); !ok || comment != "the user catalog" {
+		t.Fatalf("TableType comment = %q, %v, want the catalog comment", comment, ok)
 	}
 }
 
@@ -1073,4 +1122,490 @@ func TestColumnViewsNormalizeMetadata(t *testing.T) {
 	if _, ok := unknown.Length(); ok {
 		t.Fatal("Length was reported although the catalog had no answer")
 	}
+}
+
+func TestColumnViewsReportCatalogCommentAndUnique(t *testing.T) {
+	base := gmigrator.ColumnType{
+		NameValue:         sql.NullString{String: "name", Valid: true},
+		CommentValue:      sql.NullString{String: "driver comment", Valid: true},
+		UniqueValue:       sql.NullBool{Bool: true, Valid: true},
+		DataTypeValue:     sql.NullString{String: "varchar", Valid: true},
+		NullableValue:     sql.NullBool{Bool: true, Valid: true},
+		DefaultValueValue: sql.NullString{String: "'x'", Valid: true},
+	}
+
+	fallback := columnView{columnMetadata: base}
+	if comment, ok := fallback.Comment(); !ok || comment != "driver comment" {
+		t.Fatalf("fallback Comment = %q, %v", comment, ok)
+	}
+	if unique, ok := fallback.Unique(); !ok || !unique {
+		t.Fatalf("fallback Unique = %v, %v", unique, ok)
+	}
+
+	known := columnView{columnMetadata: base, comment: "catalog comment", commentKnown: true}
+	if comment, ok := known.Comment(); !ok || comment != "catalog comment" {
+		t.Fatalf("known Comment = %q, %v, want the catalog value", comment, ok)
+	}
+	known.unique, known.uniqueKnown = false, true
+	if unique, ok := known.Unique(); !ok || unique {
+		t.Fatalf("known Unique = %v, %v, want the catalog value", unique, ok)
+	}
+
+	hidden := columnTypeView{columnMetadata: base}
+	if _, ok := hidden.Comment(); ok {
+		t.Fatal("columnTypeView reported a comment to the generic comparison")
+	}
+}
+
+func TestColumnTypesReadsCommentsAndUnique(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		columnTypesAnswer("catalog_users"),
+		{
+			match:   "a.atttypmod",
+			columns: []scriptedColumn{{name: "attname", typeName: "name"}, {name: "atttypmod", typeName: "int4"}},
+			rows:    [][]driver.Value{{"name", int64(54)}},
+		},
+		{
+			match: "SELECT column_name, is_nullable, column_default",
+			columns: []scriptedColumn{
+				{name: "column_name", typeName: "name"},
+				{name: "is_nullable", typeName: "text"},
+				{name: "column_default", typeName: "text"},
+			},
+			rows: [][]driver.Value{{"id", "NO", nil}, {"name", "NO", nil}, {"age", "YES", nil}},
+		},
+		{
+			match:   "pd.description",
+			columns: []scriptedColumn{{name: "attname", typeName: "name"}, {name: "description", typeName: "text"}},
+			rows:    [][]driver.Value{{"name", "bob"}},
+		},
+		{
+			match:   "key_column_usage",
+			columns: []scriptedColumn{{name: "column_name", typeName: "name"}, {name: "constraint_name", typeName: "name"}},
+			rows:    [][]driver.Value{{"name", "uni_catalog_users_name"}},
+		},
+	}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	columns, err := migrator.ColumnTypes(&catalogUser{})
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	byName := map[string]gorm.ColumnType{}
+	for _, column := range columns {
+		byName[column.Name()] = column
+	}
+
+	if comment, ok := byName["name"].Comment(); !ok || comment != "bob" {
+		t.Fatalf("name comment = %q, %v, want the catalog comment", comment, ok)
+	}
+	if comment, ok := byName["age"].Comment(); !ok || comment != "" {
+		t.Fatalf("age comment = %q, %v, want a known empty comment", comment, ok)
+	}
+	if unique, ok := byName["name"].Unique(); !ok || !unique {
+		t.Fatalf("name unique = %v, %v, want the catalog answer", unique, ok)
+	}
+	if unique, ok := byName["id"].Unique(); !ok || unique {
+		t.Fatalf("id unique = %v, %v, want not unique", unique, ok)
+	}
+
+	queries := strings.Join(pool.executed(), "\n")
+	for _, want := range []string{"pd.description", "key_column_usage"} {
+		if !strings.Contains(queries, want) {
+			t.Fatalf("no catalog query %q in:\n%s", want, queries)
+		}
+	}
+}
+
+// TestColumnTypesOnlyReportsGORMManagedUnique keeps AutoMigrate from dropping a
+// constraint whose name it did not choose: the drop path can only address the
+// name the naming strategy builds.
+func TestColumnTypesOnlyReportsGORMManagedUnique(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		columnTypesAnswer("catalog_users"),
+		{
+			match: "SELECT column_name, is_nullable, column_default",
+			columns: []scriptedColumn{
+				{name: "column_name", typeName: "name"},
+				{name: "is_nullable", typeName: "text"},
+				{name: "column_default", typeName: "text"},
+			},
+			rows: [][]driver.Value{{"id", "NO", nil}, {"name", "NO", nil}, {"age", "YES", nil}},
+		},
+		{
+			match:   "pd.description",
+			columns: []scriptedColumn{{name: "attname", typeName: "name"}, {name: "description", typeName: "text"}},
+		},
+		{
+			match:   "key_column_usage",
+			columns: []scriptedColumn{{name: "column_name", typeName: "name"}, {name: "constraint_name", typeName: "name"}},
+			rows:    [][]driver.Value{{"name", "hand_made_constraint"}},
+		},
+	}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	columns, err := migrator.ColumnTypes(&catalogUser{})
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	for _, column := range columns {
+		if column.Name() != "name" {
+			continue
+		}
+		if unique, ok := column.Unique(); !ok || unique {
+			t.Fatalf("name unique = %v, %v, want a caller-named constraint left alone", unique, ok)
+		}
+		return
+	}
+	t.Fatal("name column missing")
+}
+
+func TestColumnTypesReportsToleratedCatalogFailure(t *testing.T) {
+	logger := newRecordingLogger()
+	pool := &scriptedPool{answers: []scriptedAnswer{columnTypesAnswer("catalog_users")}}
+	db := openScriptedWithConfig(t, pool, kdriver.ModePG, gorm.Config{Logger: logger})
+	migrator, ok := db.Migrator().(Migrator)
+	if !ok {
+		t.Fatalf("Migrator() = %T", db.Migrator())
+	}
+
+	columns, err := migrator.ColumnTypes(&catalogUser{})
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	if len(columns) != 3 {
+		t.Fatalf("ColumnTypes returned %d columns, want the driver's 3", len(columns))
+	}
+
+	warnings := logger.warningText()
+	for _, want := range []string{
+		"read declared lengths of",
+		"read nullability and defaults of",
+		"read comments of",
+		"read unique constraints of",
+	} {
+		if !strings.Contains(warnings, want) {
+			t.Fatalf("no warning %q in:\n%s", want, warnings)
+		}
+	}
+}
+
+func TestCatalogQueriesPropagateCommentAndUniqueErrors(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		{match: "pd.description", err: errors.New("catalog unavailable")},
+		{match: "key_column_usage", err: errors.New("catalog unavailable")},
+	}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if _, err := migrator.columnComments("catalog_users"); err == nil {
+		t.Fatal("columnComments swallowed the query error")
+	}
+	if _, err := migrator.uniqueColumns("catalog_users"); err == nil {
+		t.Fatal("uniqueColumns swallowed the query error")
+	}
+}
+
+func TestCatalogQueriesPropagateScanErrors(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		{
+			match:   "pd.description",
+			columns: []scriptedColumn{{name: "attname", typeName: "name"}, {name: "description", typeName: "text"}},
+			rows:    [][]driver.Value{{nil, "comment"}},
+		},
+		{
+			match:   "key_column_usage",
+			columns: []scriptedColumn{{name: "column_name", typeName: "name"}, {name: "constraint_name", typeName: "name"}},
+			rows:    [][]driver.Value{{nil, "uni"}},
+		},
+	}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if _, err := migrator.columnComments("catalog_users"); err == nil {
+		t.Fatal("columnComments swallowed the scan error")
+	}
+	if _, err := migrator.uniqueColumns("catalog_users"); err == nil {
+		t.Fatal("uniqueColumns swallowed the scan error")
+	}
+}
+
+func TestCreateIndexRendersServerSyntax(t *testing.T) {
+	cfg := recordingConfig()
+	db, pool := openExecuting(t, cfg)
+
+	for _, name := range []string{"idx_plain", "idx_unique", "idx_commented", "idx_concurrent", "idx_option"} {
+		if err := db.Migrator().CreateIndex(&indexOptionsUser{}, name); err != nil {
+			t.Fatalf("CreateIndex(%s): %v", name, err)
+		}
+	}
+
+	queries := strings.Join(pool.queries, "\n")
+	for _, want := range []string{
+		`CREATE INDEX "idx_plain" ON "index_options_users" ("name")`,
+		`CREATE UNIQUE INDEX "idx_unique" ON "index_options_users" USING gin ("tag") WHERE tag <> ''`,
+		`CREATE INDEX "idx_commented" ON "index_options_users" ("note")`,
+		`COMMENT ON INDEX "idx_commented" IS 'index comment'`,
+		`CREATE INDEX CONCURRENTLY "idx_concurrent" ON "index_options_users" ("email")`,
+		`CREATE INDEX "idx_option" ON "index_options_users" ("extra") WITH (fillfactor=70)`,
+	} {
+		if !strings.Contains(queries, want) {
+			t.Fatalf("no %q in:\n%s", want, queries)
+		}
+	}
+	// The generic form's MySQL comment clause must never be emitted.
+	if strings.Contains(queries, "CREATE UNIQUE INDEX \"idx_unique\" ON \"index_options_users\"(\"tag\") COMMENT") {
+		t.Fatalf("index comment was inlined into CREATE INDEX:\n%s", queries)
+	}
+}
+
+func TestCreateIndexRejectsUnknownIndex(t *testing.T) {
+	pool := &scriptedPool{}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if err := migrator.CreateIndex(&catalogUser{}, "missing_index"); err == nil {
+		t.Fatal("CreateIndex accepted an index the model does not declare")
+	}
+	if queries := pool.executed(); len(queries) != 0 {
+		t.Fatalf("CreateIndex executed %v, want nothing", queries)
+	}
+}
+
+func TestCreateTableAppliesColumnComments(t *testing.T) {
+	cfg := recordingConfig()
+	db, pool := openExecuting(t, cfg)
+
+	if err := db.Migrator().CreateTable(&commentedUser{}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+	queries := strings.Join(pool.queries, "\n")
+	if !strings.Contains(queries, `COMMENT ON COLUMN "commented_users"."name" IS 'display name'`) {
+		t.Fatalf("column comment was not applied:\n%s", queries)
+	}
+}
+
+func TestAddColumnAppliesColumnComment(t *testing.T) {
+	cfg := recordingConfig()
+	db, pool := openExecuting(t, cfg)
+
+	if err := db.Migrator().AddColumn(&commentedUser{}, "Name"); err != nil {
+		t.Fatalf("AddColumn: %v", err)
+	}
+	queries := strings.Join(pool.queries, "\n")
+	if !strings.Contains(queries, `ALTER TABLE "commented_users" ADD "name" varchar(50)`) {
+		t.Fatalf("no ADD COLUMN in:\n%s", queries)
+	}
+	if !strings.Contains(queries, `COMMENT ON COLUMN "commented_users"."name" IS 'display name'`) {
+		t.Fatalf("column comment was not applied:\n%s", queries)
+	}
+}
+
+func TestMigrateColumnAppliesCommentChange(t *testing.T) {
+	cases := []struct {
+		name      string
+		model     interface{}
+		field     string
+		live      sql.NullString
+		wantSQL   string
+		wantCount int
+	}{
+		{
+			name:      "replace",
+			model:     &commentedUser{},
+			field:     "Name",
+			live:      sql.NullString{String: "old comment", Valid: true},
+			wantSQL:   `COMMENT ON COLUMN "commented_users"."name" IS 'display name'`,
+			wantCount: 1,
+		},
+		{
+			name:      "unchanged",
+			model:     &commentedUser{},
+			field:     "Name",
+			live:      sql.NullString{String: "display name", Valid: true},
+			wantCount: 0,
+		},
+		{
+			name:      "undeclared",
+			model:     &catalogUser{},
+			field:     "Name",
+			live:      sql.NullString{String: "hand written note", Valid: true},
+			wantCount: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &scriptedPool{answers: []scriptedAnswer{{match: "COMMENT ON COLUMN"}}}
+			migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+			field := scriptedField(t, migrator.DB, tc.model, tc.field)
+
+			columnType := gmigrator.ColumnType{
+				NameValue:     sql.NullString{String: field.DBName, Valid: true},
+				DataTypeValue: sql.NullString{String: "varchar", Valid: true},
+				LengthValue:   sql.NullInt64{Int64: 50, Valid: true},
+				CommentValue:  tc.live,
+			}
+			if err := migrator.MigrateColumn(tc.model, field, columnType); err != nil {
+				t.Fatalf("MigrateColumn: %v", err)
+			}
+
+			queries := pool.executed()
+			if len(queries) != tc.wantCount {
+				t.Fatalf("executed %v, want %d statement(s)", queries, tc.wantCount)
+			}
+			if tc.wantSQL != "" && !strings.Contains(queries[0], tc.wantSQL) {
+				t.Fatalf("statement = %q, want %q", queries[0], tc.wantSQL)
+			}
+		})
+	}
+}
+
+func TestMigrateColumnMigratesUniqueConstraint(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		pool := &scriptedPool{answers: []scriptedAnswer{{match: "ADD CONSTRAINT"}}}
+		migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+		field := scriptedField(t, migrator.DB, &uniqueUser{}, "Email")
+
+		columnType := gmigrator.ColumnType{
+			NameValue:     sql.NullString{String: "email", Valid: true},
+			DataTypeValue: sql.NullString{String: "varchar", Valid: true},
+			LengthValue:   sql.NullInt64{Int64: 80, Valid: true},
+			UniqueValue:   sql.NullBool{Bool: false, Valid: true},
+		}
+		if err := migrator.MigrateColumn(&uniqueUser{}, field, columnType); err != nil {
+			t.Fatalf("MigrateColumn: %v", err)
+		}
+		queries := strings.Join(pool.executed(), "\n")
+		if !strings.Contains(queries, `ADD CONSTRAINT "uni_unique_users_email" UNIQUE ("email")`) {
+			t.Fatalf("unique constraint was not created:\n%s", queries)
+		}
+	})
+
+	t.Run("drop", func(t *testing.T) {
+		pool := &scriptedPool{answers: []scriptedAnswer{{match: "DROP CONSTRAINT"}}}
+		migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+		field := scriptedField(t, migrator.DB, &catalogUser{}, "Name")
+
+		columnType := gmigrator.ColumnType{
+			NameValue:     sql.NullString{String: "name", Valid: true},
+			DataTypeValue: sql.NullString{String: "varchar", Valid: true},
+			LengthValue:   sql.NullInt64{Int64: 50, Valid: true},
+			UniqueValue:   sql.NullBool{Bool: true, Valid: true},
+		}
+		if err := migrator.MigrateColumn(&catalogUser{}, field, columnType); err != nil {
+			t.Fatalf("MigrateColumn: %v", err)
+		}
+		queries := strings.Join(pool.executed(), "\n")
+		if !strings.Contains(queries, `DROP CONSTRAINT "uni_catalog_users_name"`) {
+			t.Fatalf("unique constraint was not dropped:\n%s", queries)
+		}
+	})
+}
+
+func TestMigrateColumnComparesBinaryWidth(t *testing.T) {
+	matching := &scriptedPool{}
+	changed := &scriptedPool{answers: []scriptedAnswer{{match: "DROP DEFAULT"}, {match: " TYPE "}}}
+
+	migrator := scriptedMigrator(t, matching, kdriver.ModeMySQL)
+	field := scriptedField(t, migrator.DB, &binaryUser{}, "Blob")
+	columnType := gmigrator.ColumnType{
+		NameValue:     sql.NullString{String: "blob", Valid: true},
+		DataTypeValue: sql.NullString{String: "varbinary", Valid: true},
+		LengthValue:   sql.NullInt64{Int64: 16, Valid: true},
+	}
+	if err := migrator.MigrateColumn(&binaryUser{}, field, columnType); err != nil {
+		t.Fatalf("MigrateColumn: %v", err)
+	}
+	if queries := matching.executed(); len(queries) != 0 {
+		t.Fatalf("MigrateColumn executed %v, want the matching width left alone", queries)
+	}
+
+	wide := scriptedMigrator(t, changed, kdriver.ModeMySQL)
+	wideField := scriptedField(t, wide.DB, &binaryUser{}, "Blob")
+	columnType.LengthValue = sql.NullInt64{Int64: 32, Valid: true}
+	if err := wide.MigrateColumn(&binaryUser{}, wideField, columnType); err != nil {
+		t.Fatalf("MigrateColumn: %v", err)
+	}
+	queries := strings.Join(changed.executed(), "\n")
+	if !strings.Contains(queries, `ALTER TABLE "binary_users" ALTER COLUMN "blob" TYPE varbinary(16)`) {
+		t.Fatalf("binary width change was not applied:\n%s", queries)
+	}
+}
+
+func TestCreateTablePropagatesDDLError(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{{
+		match: "CREATE TABLE",
+		err:   errors.New("ddl failed"),
+	}}}
+	db := openScripted(t, pool, kdriver.ModePG)
+
+	if err := db.Migrator().CreateTable(&commentedUser{}); err == nil {
+		t.Fatal("CreateTable swallowed the DDL error")
+	}
+}
+
+func TestCreateTablePropagatesCommentError(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		{match: "CREATE TABLE"},
+		{match: "COMMENT ON COLUMN", err: errors.New("comment failed")},
+	}}
+	db := openScripted(t, pool, kdriver.ModePG)
+
+	if err := db.Migrator().CreateTable(&commentedUser{}); err == nil {
+		t.Fatal("CreateTable swallowed the comment error")
+	}
+}
+
+func TestAddColumnPropagatesError(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{{
+		match: "ALTER TABLE",
+		err:   errors.New("ddl failed"),
+	}}}
+	db := openScripted(t, pool, kdriver.ModePG)
+
+	if err := db.Migrator().AddColumn(&commentedUser{}, "Name"); err == nil {
+		t.Fatal("AddColumn swallowed the DDL error")
+	}
+}
+
+func TestCreateIndexRejectsValueWithoutSchema(t *testing.T) {
+	pool := &scriptedPool{}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if err := migrator.CreateIndex("catalog_users", "idx_plain"); err == nil {
+		t.Fatal("CreateIndex accepted a value without a schema")
+	}
+}
+
+func TestCreateIndexPropagatesDDLError(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{{
+		match: "CREATE INDEX",
+		err:   errors.New("ddl failed"),
+	}}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if err := migrator.CreateIndex(&indexOptionsUser{}, "idx_plain"); err == nil {
+		t.Fatal("CreateIndex swallowed the DDL error")
+	}
+}
+
+func TestUniqueColumnsPropagatesRowError(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{{
+		match:   "key_column_usage",
+		columns: []scriptedColumn{{name: "column_name", typeName: "name"}, {name: "constraint_name", typeName: "name"}},
+		rows:    [][]driver.Value{{"name", "uni_catalog_users_name"}},
+		rowErr:  errors.New("row read failed"),
+	}}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if _, err := migrator.uniqueColumns("catalog_users"); err == nil {
+		t.Fatal("uniqueColumns swallowed the iteration error")
+	}
+}
+
+func TestWarnToleratesMissingLogger(t *testing.T) {
+	migrator := scriptedMigrator(t, &scriptedPool{}, kdriver.ModePG)
+	migrator.DB.Logger = nil
+
+	// A tolerated catalog failure must not panic when the caller supplied no
+	// logger, which GORM only defaults at Open.
+	migrator.warn("test %d", 1)
 }

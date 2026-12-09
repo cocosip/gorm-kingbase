@@ -1,7 +1,9 @@
 package kingbase
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -37,13 +39,109 @@ func (d *Dialector) Migrator(db *gorm.DB) gorm.Migrator {
 	}
 }
 
+// CreateTable creates the table, then applies the column comments. GORM's column
+// definition carries none: a comment is a separate COMMENT ON COLUMN statement.
+func (m Migrator) CreateTable(values ...interface{}) error {
+	if err := m.Migrator.CreateTable(values...); err != nil {
+		return err
+	}
+	for _, value := range m.ReorderModels(values, false) {
+		if err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+			if stmt.Schema == nil {
+				return nil
+			}
+			for _, name := range stmt.Schema.DBNames {
+				field := stmt.Schema.FieldsByDBName[name]
+				if field.Comment == "" || field.IgnoreMigration {
+					continue
+				}
+				if err := m.setColumnComment(stmt, field, field.Comment); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AddColumn adds one column, then applies the comment its model declares.
+func (m Migrator) AddColumn(value interface{}, field string) error {
+	if err := m.Migrator.AddColumn(value, field); err != nil {
+		return err
+	}
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema == nil {
+			return nil
+		}
+		schemaField := stmt.Schema.LookUpField(field)
+		if schemaField == nil || schemaField.Comment == "" {
+			return nil
+		}
+		return m.setColumnComment(stmt, schemaField, schemaField.Comment)
+	})
+}
+
+// CreateIndex creates the index a model's index tag describes. The generic form
+// cannot: it appends MySQL's COMMENT clause, which every mode rejects; it drops
+// a partial index's WHERE; and it writes USING after the column list instead of
+// before it. The index comment is then applied separately.
+func (m Migrator) CreateIndex(value interface{}, name string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema == nil {
+			return errors.New("failed to get schema")
+		}
+		index := stmt.Schema.LookIndex(name)
+		if index == nil {
+			return fmt.Errorf("failed to create index with name %s", name)
+		}
+
+		columns := m.BuildIndexOptions(index.Fields, stmt)
+		createIndexSQL := "CREATE "
+		if index.Class != "" {
+			createIndexSQL += index.Class + " "
+		}
+		// CONCURRENTLY has to follow CREATE; every other option follows the column
+		// list, which is where the server expects it.
+		concurrent := strings.EqualFold(strings.TrimSpace(index.Option), "CONCURRENTLY")
+		createIndexSQL += "INDEX "
+		if concurrent {
+			createIndexSQL += "CONCURRENTLY "
+		}
+		createIndexSQL += "? ON ?"
+		values := []interface{}{clause.Column{Name: index.Name}, m.CurrentTable(stmt)}
+		if index.Type != "" {
+			createIndexSQL += " USING " + index.Type
+		}
+		createIndexSQL += " ?"
+		values = append(values, columns)
+		if index.Option != "" && !concurrent {
+			createIndexSQL += " " + index.Option
+		}
+		if index.Where != "" {
+			createIndexSQL += " WHERE " + index.Where
+		}
+		if err := m.DB.Exec(createIndexSQL, values...).Error; err != nil {
+			return err
+		}
+		if index.Comment == "" {
+			return nil
+		}
+		return m.DB.Exec("COMMENT ON INDEX ? IS ?",
+			clause.Column{Name: index.Name},
+			clause.Expr{SQL: m.Dialector.Explain("?", index.Comment)}).Error
+	})
+}
+
 // columnTypeView presents a live column the way this dialect's type spellings are
 // compared. Two driver facts make this necessary: the server reports internal
 // names (int8, float8, bool) rather than the SQL names DataTypeOf emits, and
 // Length reports a byte width (8 for int8 and timestamptz) that the generic
 // migrator reads as a character length. Feeding the generic comparison a
-// normalized view keeps GORM's nullable, default and comment handling intact
-// while removing the false differences.
+// normalized view keeps GORM's default handling intact while removing the false
+// differences; nullability and comments are applied by this package instead.
 type columnTypeView struct {
 	columnMetadata
 	name      string
@@ -83,6 +181,11 @@ func (v columnTypeView) Length() (int64, bool) {
 // so nullability is applied explicitly in MigrateColumn instead.
 func (v columnTypeView) Nullable() (bool, bool) { return false, false }
 
+// Comment hides the live comment from the generic comparison: changing a comment
+// needs only COMMENT ON COLUMN, while the generic branch reacts by re-running the
+// whole ALTER COLUMN … TYPE sequence, which can reject a narrowing conversion.
+func (v columnTypeView) Comment() (string, bool) { return "", false }
+
 // columnView reports a catalog answer where the driver's result metadata has
 // none: a character length the SQL Server mode omits, plus nullability and
 // default values, which no mode can carry in a RowDescription.
@@ -95,6 +198,10 @@ type columnView struct {
 	nullableKnown bool
 	defaultValue  string
 	defaultKnown  bool
+	comment       string
+	commentKnown  bool
+	unique        bool
+	uniqueKnown   bool
 }
 
 func (v columnView) Length() (int64, bool) {
@@ -118,6 +225,20 @@ func (v columnView) DefaultValue() (string, bool) {
 	return v.columnMetadata.DefaultValue()
 }
 
+func (v columnView) Comment() (string, bool) {
+	if v.commentKnown {
+		return v.comment, true
+	}
+	return v.columnMetadata.Comment()
+}
+
+func (v columnView) Unique() (bool, bool) {
+	if v.uniqueKnown {
+		return v.unique, true
+	}
+	return v.columnMetadata.Unique()
+}
+
 const (
 	// characterTypmodHeader is the fixed offset PostgreSQL adds to a declared
 	// character length.
@@ -138,11 +259,26 @@ func characterLength(typmod int64) (int64, bool) {
 	return typmod - characterTypmodHeader, true
 }
 
+// columnCatalogData holds the answers of one table's catalog reads. The boolean
+// pair records whether the table-wide query succeeded, which is what makes an
+// absent entry mean "no comment" or "not unique" rather than "not read".
+type columnCatalogData struct {
+	lengths     map[string]int64
+	nullability map[string]bool
+	defaults    map[string]string
+	comments    map[string]string
+	uniques     map[string]string
+	commentsOK  bool
+	uniquesOK   bool
+}
+
 // ColumnTypes fills in what the driver's result metadata cannot supply: a
-// character length the SQL Server mode leaves unreported (the server keeps it in
-// pg_attribute.atttypmod), plus nullability and default values (a RowDescription
-// carries neither). Each catalog query runs once per table, and only when a
-// column needs it.
+// declared length the SQL Server mode leaves unreported (the server keeps it in
+// pg_attribute.atttypmod), plus nullability, default values, comments and
+// single-column unique constraints (a RowDescription carries none of them). Each
+// catalog query runs once per table, and it answers as much as it can when one of
+// them fails: GORM's nullable and default handling stays intact, and the miss is
+// logged instead of being mistaken for "no difference".
 func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 	columnTypes, err := m.Migrator.ColumnTypes(value)
 	if err != nil {
@@ -157,7 +293,25 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 		return columnTypes, nil
 	}
 
-	needLength, needCatalog := false, false
+	needLength, needCatalog := columnMetadataNeeds(columnTypes)
+	if !needLength && !needCatalog {
+		return columnTypes, nil
+	}
+
+	data := m.readColumnCatalog(table, needLength, needCatalog)
+	for i, columnType := range columnTypes {
+		view := m.columnView(columnType, table, data)
+		if view.lengthKnown || view.nullableKnown || view.defaultKnown ||
+			view.commentKnown || view.uniqueKnown {
+			columnTypes[i] = view
+		}
+	}
+	return columnTypes, nil
+}
+
+// columnMetadataNeeds reports which catalog reads the driver's metadata leaves
+// necessary: a declared width, and the table-wide answers.
+func columnMetadataNeeds(columnTypes []gorm.ColumnType) (needLength, needCatalog bool) {
 	for _, columnType := range columnTypes {
 		if _, ok := columnType.Nullable(); !ok {
 			needCatalog = true
@@ -165,64 +319,88 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 		if _, ok := columnType.DefaultValue(); !ok {
 			needCatalog = true
 		}
-		if !textColumn(columnType) {
-			continue
+		if _, ok := columnType.Comment(); !ok {
+			needCatalog = true
 		}
-		if !usableLength(columnType) {
+		if _, ok := columnType.Unique(); !ok {
+			needCatalog = true
+		}
+		if lengthColumn(columnType) && !usableLength(columnType) {
 			needLength = true
 		}
 	}
-	if !needLength && !needCatalog {
-		return columnTypes, nil
-	}
-
-	var (
-		lengths     map[string]int64
-		nullability map[string]bool
-		defaults    map[string]string
-	)
-	if needLength {
-		if lengths, err = m.characterLengths(table); err != nil {
-			return columnTypes, nil
-		}
-	}
-	if needCatalog {
-		if nullability, defaults, err = m.columnCatalog(table); err != nil {
-			return columnTypes, nil
-		}
-	}
-
-	for i, columnType := range columnTypes {
-		view := columnView{columnMetadata: columnType}
-		if _, ok := columnType.Nullable(); !ok {
-			if nullable, found := nullability[columnType.Name()]; found {
-				view.nullable, view.nullableKnown = nullable, true
-			}
-		}
-		if _, ok := columnType.DefaultValue(); !ok {
-			if defaultValue, found := defaults[columnType.Name()]; found {
-				view.defaultValue, view.defaultKnown = defaultValue, true
-			}
-		}
-		if textColumn(columnType) {
-			if !usableLength(columnType) {
-				// The catalog answers for a width the driver could not, and the
-				// answer for an unbounded type is "unknown" rather than the
-				// server's sentinel.
-				view.length, view.lengthOK = lengths[columnType.Name()]
-				view.lengthKnown = true
-			}
-		}
-		if view.lengthKnown || view.nullableKnown || view.defaultKnown {
-			columnTypes[i] = view
-		}
-	}
-	return columnTypes, nil
+	return needLength, needCatalog
 }
 
-// textColumn reports whether a live column's type carries a character length.
-func textColumn(columnType gorm.ColumnType) bool {
-	return isTextBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName())))
+// readColumnCatalog runs the catalog queries a table needs. A failed query is
+// logged and its answer stays empty; the others still apply.
+func (m Migrator) readColumnCatalog(table string, needLength, needCatalog bool) columnCatalogData {
+	var data columnCatalogData
+	var err error
+
+	if needLength {
+		if data.lengths, err = m.characterLengths(table); err != nil {
+			m.warn("read declared lengths of %q: %v", table, err)
+			data.lengths = nil
+		}
+	}
+	if !needCatalog {
+		return data
+	}
+	if data.nullability, data.defaults, err = m.columnCatalog(table); err != nil {
+		m.warn("read nullability and defaults of %q: %v", table, err)
+		data.nullability, data.defaults = nil, nil
+	}
+	if data.comments, err = m.columnComments(table); err != nil {
+		m.warn("read comments of %q: %v", table, err)
+		data.comments = nil
+	} else {
+		data.commentsOK = true
+	}
+	if data.uniques, err = m.uniqueColumns(table); err != nil {
+		m.warn("read unique constraints of %q: %v", table, err)
+		data.uniques = nil
+	} else {
+		data.uniquesOK = true
+	}
+	return data
+}
+
+// columnView overlays one column's catalog answers on the driver metadata.
+func (m Migrator) columnView(columnType gorm.ColumnType, table string, data columnCatalogData) columnView {
+	view := columnView{columnMetadata: columnType}
+	if _, ok := columnType.Nullable(); !ok {
+		if nullable, found := data.nullability[columnType.Name()]; found {
+			view.nullable, view.nullableKnown = nullable, true
+		}
+	}
+	if _, ok := columnType.DefaultValue(); !ok {
+		if defaultValue, found := data.defaults[columnType.Name()]; found {
+			view.defaultValue, view.defaultKnown = defaultValue, true
+		}
+	}
+	if _, ok := columnType.Comment(); !ok && data.commentsOK {
+		view.comment, view.commentKnown = data.comments[columnType.Name()], true
+	}
+	if _, ok := columnType.Unique(); !ok && data.uniquesOK {
+		// Only a GORM-named one-column constraint is reported: it is the shape
+		// MigrateColumnUnique can drop without touching a caller-made name.
+		expected := m.DB.NamingStrategy.UniqueName(table, columnType.Name())
+		view.unique = data.uniques[columnType.Name()] == expected
+		view.uniqueKnown = true
+	}
+	if lengthColumn(columnType) && !usableLength(columnType) {
+		// The catalog answers for a width the driver could not, and the answer for
+		// an unbounded type is "unknown" rather than the server's sentinel.
+		view.length, view.lengthOK = data.lengths[columnType.Name()]
+		view.lengthKnown = true
+	}
+	return view
+}
+
+// lengthColumn reports whether a live column's type carries a declared width.
+func lengthColumn(columnType gorm.ColumnType) bool {
+	return isLengthBase(baseTypeOf(strings.ToLower(columnType.DatabaseTypeName())))
 }
 
 // usableLength reports whether the driver supplied a character width, treating
@@ -264,7 +442,6 @@ WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.attt
 	return lengths, rows.Err()
 }
 
-// columnNullability reads every column's nullability from the catalog.
 // columnCatalog reads nullability and default values for every column of a table
 // in one query. A default only enters the map when one is declared, so the
 // caller can tell "no default" from "not read".
@@ -298,6 +475,97 @@ WHERE table_schema = current_schema() AND table_name = ?`,
 	return nullability, defaults, rows.Err()
 }
 
+// columnComments reads every column's comment from the catalog. A comment is an
+// attribute of the column, keyed by its attnum in pg_description; a column
+// without one appears with no description, so the map covers every column and an
+// absent entry can only mean "not read".
+func (m Migrator) columnComments(table string) (map[string]string, error) {
+	rows, err := m.DB.Raw(`
+SELECT a.attname, pd.description
+FROM pg_attribute AS a
+JOIN pg_class AS t ON t.oid = a.attrelid
+JOIN pg_namespace AS n ON n.oid = t.relnamespace
+LEFT JOIN pg_description AS pd ON pd.objoid = t.oid AND pd.objsubid = a.attnum
+WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0`,
+		truncateIdentifier(table)).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	comments := make(map[string]string)
+	for rows.Next() {
+		var (
+			name        string
+			description sql.NullString
+		)
+		if err := rows.Scan(&name, &description); err != nil {
+			return nil, err
+		}
+		comments[name] = description.String
+	}
+	return comments, rows.Err()
+}
+
+// uniqueColumns reads the name of the unique constraint covering exactly one
+// column, keyed by that column. A constraint spanning several columns is
+// skipped: the model's unique tag always builds a one-column constraint, and
+// MigrateColumnUnique may only drop the constraint it named.
+func (m Migrator) uniqueColumns(table string) (map[string]string, error) {
+	rows, err := m.DB.Raw(`
+SELECT kcu.column_name, kcu.constraint_name
+FROM information_schema.table_constraints AS tc
+JOIN information_schema.key_column_usage AS kcu
+  ON kcu.constraint_schema = tc.constraint_schema
+ AND kcu.table_name = tc.table_name
+ AND kcu.constraint_name = tc.constraint_name
+WHERE tc.constraint_type = 'UNIQUE' AND tc.table_schema = current_schema() AND tc.table_name = ?`,
+		truncateIdentifier(table)).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	byConstraint := make(map[string][]string)
+	byColumn := make(map[string][]string)
+	for rows.Next() {
+		var column, constraint string
+		if err := rows.Scan(&column, &constraint); err != nil {
+			return nil, err
+		}
+		byConstraint[constraint] = append(byConstraint[constraint], column)
+		byColumn[column] = append(byColumn[column], constraint)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	unique := make(map[string]string)
+	for column, constraints := range byColumn {
+		for _, constraint := range constraints {
+			if len(byConstraint[constraint]) == 1 {
+				unique[column] = constraint
+				break
+			}
+		}
+	}
+	return unique, nil
+}
+
+// warn reports a tolerated catalog failure through GORM's logger. The columns
+// keep the answers that did arrive; the alternative, failing the whole migration,
+// would stop a deployment over one unreadable catalog.
+func (m Migrator) warn(format string, args ...interface{}) {
+	if m.DB == nil || m.DB.Logger == nil {
+		return
+	}
+	ctx := context.Background()
+	if m.DB.Statement != nil && m.DB.Statement.Context != nil {
+		ctx = m.DB.Statement.Context
+	}
+	m.DB.Logger.Warn(ctx, "kingbase: "+format, args...)
+}
+
 // normalizeDefault reduces a catalog default expression to the value a model
 // declares. The server renders it with a type cast ("'alice'::varchar",
 // "'alice'::character varying"), which a model tag never repeats. A cast inside
@@ -310,7 +578,7 @@ func normalizeDefault(value string) string {
 }
 
 // MigrateColumn normalizes the column view before the generic comparison runs,
-// then applies the model's not-null declaration.
+// then applies the model's not-null and comment declarations.
 func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
 	if field.IgnoreMigration {
 		return nil
@@ -332,11 +600,38 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 	if err := m.Migrator.MigrateColumn(value, field, columnTypeView{
 		columnMetadata: columnType,
 		name:           name,
-		useLength:      isTextBase(baseTypeOf(generated)),
+		useLength:      isLengthBase(baseTypeOf(generated)),
 	}); err != nil {
 		return err
 	}
-	return m.migrateColumnNullable(value, field, columnType)
+	if err := m.migrateColumnNullable(value, field, columnType); err != nil {
+		return err
+	}
+	return m.migrateColumnComment(value, field, columnType)
+}
+
+// migrateColumnComment applies the model's declared comment to the live column.
+// A model without a comment is not a request to delete one: a comment added
+// directly in the database stays, as it does with GORM's PostgreSQL driver.
+func (m Migrator) migrateColumnComment(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
+	if field.Comment == "" {
+		return nil
+	}
+	if current, known := columnType.Comment(); known && current == field.Comment {
+		return nil
+	}
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.setColumnComment(stmt, field, field.Comment)
+	})
+}
+
+// setColumnComment writes one column's comment. COMMENT ON COLUMN is a utility
+// statement, so the value is inlined as a quoted literal: a bound parameter is
+// not accepted there.
+func (m Migrator) setColumnComment(stmt *gorm.Statement, field *schema.Field, comment string) error {
+	return m.DB.Exec("COMMENT ON COLUMN ?.? IS ?",
+		m.CurrentTable(stmt), clause.Column{Name: field.DBName},
+		clause.Expr{SQL: m.Dialector.Explain("?", comment)}).Error
 }
 
 // migrateColumnNullable applies the model's not-null declaration to the live
@@ -458,11 +753,12 @@ func baseTypeOf(sqlType string) string {
 	return sqlType
 }
 
-// isTextBase reports whether a base type carries a character length GORM can
-// compare, which is the only case where Length is meaningful.
-func isTextBase(base string) bool {
+// isLengthBase reports whether a base type carries a declared character or byte
+// width GORM can compare, which is the only case where Length is meaningful.
+func isLengthBase(base string) bool {
 	switch base {
-	case "varchar", "varchar2", "nvarchar", "char", "nchar", "bpchar", "text":
+	case "varchar", "varchar2", "nvarchar", "char", "nchar", "bpchar", "text",
+		"varbinary", "blob", "bytea":
 		return true
 	default:
 		return false
@@ -652,17 +948,25 @@ WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0`, table).R
 	return columns, rows.Err()
 }
 
-// TableType reads the table kind from information_schema; the generic
+// TableType reads the table kind and its comment from the catalog; the generic
 // implementation reports "not supported".
 func (m Migrator) TableType(dst interface{}) (gorm.TableType, error) {
 	var tableType migrator.TableType
 
 	err := m.RunWithValue(dst, func(stmt *gorm.Statement) error {
-		return m.DB.Raw(`
+		if err := m.DB.Raw(`
 SELECT table_schema, table_name, table_type
 FROM information_schema.tables
 WHERE table_schema = current_schema() AND table_name = ?`, stmt.Table).
-			Row().Scan(&tableType.SchemaValue, &tableType.NameValue, &tableType.TypeValue)
+			Row().Scan(&tableType.SchemaValue, &tableType.NameValue, &tableType.TypeValue); err != nil {
+			return err
+		}
+		return m.DB.Raw(`
+SELECT obj_description(t.oid, 'pg_class')
+FROM pg_class AS t
+JOIN pg_namespace AS n ON n.oid = t.relnamespace
+WHERE t.relname = ? AND n.nspname = current_schema()`, stmt.Table).
+			Row().Scan(&tableType.CommentValue)
 	})
 
 	return tableType, err

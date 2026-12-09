@@ -45,6 +45,10 @@ type scriptedAnswer struct {
 	columns []scriptedColumn
 	rows    [][]driver.Value
 	err     error
+	// rowErr is returned by the result set once its rows are exhausted, so a test
+	// can exercise the iteration-error path (rows.Err) rather than only a query
+	// error.
+	rowErr error
 }
 
 // scriptedPool is both the driver's state and the query log.
@@ -129,7 +133,7 @@ func (c *scriptedConn) QueryContext(_ context.Context, query string, _ []driver.
 	if answer.err != nil {
 		return nil, answer.err
 	}
-	return &scriptedRows{columns: answer.columns, values: answer.rows}, nil
+	return &scriptedRows{columns: answer.columns, values: answer.rows, rowErr: answer.rowErr}, nil
 }
 
 type scriptedTx struct{}
@@ -148,6 +152,7 @@ type scriptedRows struct {
 	columns []scriptedColumn
 	values  [][]driver.Value
 	next    int
+	rowErr  error
 }
 
 func (r *scriptedRows) Columns() []string {
@@ -162,6 +167,9 @@ func (r *scriptedRows) Close() error { return nil }
 
 func (r *scriptedRows) Next(dest []driver.Value) error {
 	if r.next >= len(r.values) {
+		if r.rowErr != nil {
+			return r.rowErr
+		}
 		return io.EOF
 	}
 	copy(dest, r.values[r.next])
@@ -214,16 +222,53 @@ func scriptedDB(t *testing.T, pool *scriptedPool) *sql.DB {
 // needed.
 func openScripted(t *testing.T, pool *scriptedPool, mode kdriver.CompatibilityMode) *gorm.DB {
 	t.Helper()
+	return openScriptedWithConfig(t, pool, mode, gorm.Config{})
+}
+
+// openScriptedWithConfig is openScripted with extra GORM configuration, for a
+// test that needs its own logger.
+func openScriptedWithConfig(
+	t *testing.T,
+	pool *scriptedPool,
+	mode kdriver.CompatibilityMode,
+	config gorm.Config,
+) *gorm.DB {
+	t.Helper()
 
 	cfg := Config{Conn: scriptedDB(t, pool), Mode: mode, SkipInitializeWithVersion: true}
-	db, err := gorm.Open(&Dialector{Config: &cfg}, &gorm.Config{
-		Logger:               logger.Discard,
-		DisableAutomaticPing: true,
-	})
+	config.DisableAutomaticPing = true
+	if config.Logger == nil {
+		config.Logger = logger.Discard
+	}
+	db, err := gorm.Open(&Dialector{Config: &cfg}, &config)
 	if err != nil {
 		t.Fatalf("gorm.Open: %v", err)
 	}
 	return db
+}
+
+// recordingLogger collects warnings so a test can prove a tolerated failure was
+// reported rather than swallowed.
+type recordingLogger struct {
+	logger.Interface
+	mu       sync.Mutex
+	warnings []string
+}
+
+func newRecordingLogger() *recordingLogger {
+	return &recordingLogger{Interface: logger.Discard}
+}
+
+func (l *recordingLogger) Warn(_ context.Context, msg string, data ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, data...))
+}
+
+func (l *recordingLogger) warningText() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.warnings, "\n")
 }
 
 // scriptedMigrator returns this dialect's concrete migrator over the scripted
