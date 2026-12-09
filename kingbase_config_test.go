@@ -209,3 +209,17 @@ func TestInitializeRejectsInvalidDriverConfig(t *testing.T) {
 		t.Fatalf("error = %v, want the driver's validation error", err)
 	}
 }
+
+func TestInitializeRejectsNegativeDatetimePrecision(t *testing.T) {
+	precision := -1
+	cfg := offlineConfig()
+	cfg.DefaultDatetimePrecision = &precision
+
+	_, err := gorm.Open(&Dialector{Config: &cfg}, &gorm.Config{
+		Logger:               logger.Discard,
+		DisableAutomaticPing: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "DefaultDatetimePrecision") {
+		t.Fatalf("error = %v, want a precision validation error", err)
+	}
+}

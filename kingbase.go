@@ -183,6 +183,10 @@ func (c *Config) validate() error {
 		return errors.New("kingbase: one of DSN, DriverConfig or Conn is required")
 	case c.Conn != nil && c.Mode == kdriver.ModeAuto:
 		return errors.New("kingbase: Mode must be concrete when an external Conn is used")
+	case c.DefaultDatetimePrecision != nil && *c.DefaultDatetimePrecision < 0:
+		// A negative precision would render "timestamptz(-1)", which the server
+		// rejects; the type must never be spelled without a valid precision.
+		return errors.New("kingbase: DefaultDatetimePrecision must not be negative")
 	}
 	return nil
 }
