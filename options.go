@@ -9,7 +9,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Errors reported by WithConn.
+// Errors reported by the connection bridge.
 var (
 	// ErrNoConnection means the DB has no usable connection pool.
 	ErrNoConnection = errors.New("kingbase: no connection pool available")
@@ -18,6 +18,9 @@ var (
 	// connection, which would escape the transaction boundary.
 	ErrTransactionConnection = errors.New(
 		"kingbase: WithConn does not borrow a connection inside a transaction; pass the current *sql.Tx instead")
+	// ErrNoTransaction means TxConn was called on a statement that is not pinned
+	// to a transaction.
+	ErrNoTransaction = errors.New("kingbase: the current statement is not pinned to a transaction")
 )
 
 // WithConn runs fn on the connection the current statement is pinned to, or on a
@@ -46,6 +49,26 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 	return withConn(ctx, db.Statement.ConnPool, fn)
 }
 
+// TxConn returns the *sql.Tx the current statement is pinned to, unwrapping a
+// prepared-statement transaction. It is the handle a caller needs inside a
+// transaction, where WithConn refuses to borrow a second connection: COPY ...
+// FROM STDIN needs the transaction's Prepare, and a server-side cursor belongs to
+// the transaction that opened it.
+func TxConn(db *gorm.DB) (*sql.Tx, error) {
+	if db == nil || db.Statement == nil || db.Statement.ConnPool == nil {
+		return nil, ErrNoConnection
+	}
+	switch pool := db.Statement.ConnPool.(type) {
+	case *sql.Tx:
+		return pool, nil
+	case *gorm.PreparedStmtTX:
+		if tx, ok := pool.Tx.(*sql.Tx); ok {
+			return tx, nil
+		}
+	}
+	return nil, ErrNoTransaction
+}
+
 func withConn[T any](
 	ctx context.Context,
 	pool gorm.ConnPool,
@@ -64,6 +87,10 @@ func withConn[T any](
 		defer func() { _ = conn.Close() }()
 		return fn(ctx, conn)
 	case *sql.Tx:
+		return zero, ErrTransactionConnection
+	case *gorm.PreparedStmtTX:
+		// A prepared-statement transaction wraps the *sql.Tx; borrowing would still
+		// escape the transaction boundary.
 		return zero, ErrTransactionConnection
 	case *gorm.PreparedStmtDB:
 		// A prepared-statement session wraps the real pool; unwrap it, because the

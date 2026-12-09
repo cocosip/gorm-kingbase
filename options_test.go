@@ -220,3 +220,90 @@ func TestWithConnUnwrapsPreparedStatements(t *testing.T) {
 		t.Fatalf("value = %q, want ok", got)
 	}
 }
+
+func TestWithConnRejectsPreparedStatementTransaction(t *testing.T) {
+	sqlDB := fakeSQLDB(t)
+	cfg := Config{Conn: sqlDB, Mode: kdriver.ModePG, SkipInitializeWithVersion: true}
+	db, err := gorm.Open(&Dialector{Config: &cfg}, &gorm.Config{
+		PrepareStmt:          true,
+		DisableAutomaticPing: true,
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("Begin: %v", tx.Error)
+	}
+	defer func() { _ = tx.Rollback().Error }()
+
+	if _, err := WithConn(tx, func(context.Context, *sql.Conn) (int, error) {
+		t.Fatal("WithConn borrowed a connection inside a prepared-statement transaction")
+		return 0, nil
+	}); !errors.Is(err, ErrTransactionConnection) {
+		t.Fatalf("error = %v, want ErrTransactionConnection", err)
+	}
+}
+
+func TestTxConnReturnsTransaction(t *testing.T) {
+	sqlDB := fakeSQLDB(t)
+	db := openWithPool(t, sqlDB)
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("Begin: %v", tx.Error)
+	}
+	defer func() { _ = tx.Rollback().Error }()
+
+	got, err := TxConn(tx)
+	if err != nil {
+		t.Fatalf("TxConn: %v", err)
+	}
+	if got == nil {
+		t.Fatal("TxConn returned a nil transaction")
+	}
+}
+
+func TestTxConnUnwrapsPreparedStatementTransaction(t *testing.T) {
+	sqlDB := fakeSQLDB(t)
+	cfg := Config{Conn: sqlDB, Mode: kdriver.ModePG, SkipInitializeWithVersion: true}
+	db, err := gorm.Open(&Dialector{Config: &cfg}, &gorm.Config{
+		PrepareStmt:          true,
+		DisableAutomaticPing: true,
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("Begin: %v", tx.Error)
+	}
+	defer func() { _ = tx.Rollback().Error }()
+	if _, ok := tx.Statement.ConnPool.(*gorm.PreparedStmtTX); !ok {
+		t.Fatalf("transaction pool = %T, want *gorm.PreparedStmtTX", tx.Statement.ConnPool)
+	}
+
+	got, err := TxConn(tx)
+	if err != nil {
+		t.Fatalf("TxConn: %v", err)
+	}
+	if got == nil {
+		t.Fatal("TxConn returned a nil transaction")
+	}
+}
+
+func TestTxConnRejectsNonTransaction(t *testing.T) {
+	if _, err := TxConn(nil); !errors.Is(err, ErrNoConnection) {
+		t.Fatalf("nil DB error = %v, want ErrNoConnection", err)
+	}
+
+	db := openWithPool(t, fakeSQLDB(t))
+	if _, err := TxConn(db); !errors.Is(err, ErrNoTransaction) {
+		t.Fatalf("plain pool error = %v, want ErrNoTransaction", err)
+	}
+
+	db.Statement.ConnPool = stubConnPool{}
+	if _, err := TxConn(db); !errors.Is(err, ErrNoTransaction) {
+		t.Fatalf("unsupported pool error = %v, want ErrNoTransaction", err)
+	}
+}

@@ -3,7 +3,6 @@ package kingbase_test
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"time"
 
@@ -62,9 +61,9 @@ func ExampleWithConn_copyIn() {
 	rows := [][2]any{{1, "alice"}, {2, "bob"}}
 
 	_ = db.Transaction(func(tx *gorm.DB) error {
-		sqlTx, ok := tx.Statement.ConnPool.(*sql.Tx)
-		if !ok {
-			return errors.New("not a transaction")
+		sqlTx, err := kingbase.TxConn(tx)
+		if err != nil {
+			return err
 		}
 		stmt, err := sqlTx.Prepare(kdriver.CopyIn("users", "id", "name"))
 		if err != nil {
@@ -89,9 +88,9 @@ func ExampleWithConn_cursor() {
 	db := new(gorm.DB)
 
 	_ = db.Transaction(func(tx *gorm.DB) error {
-		sqlTx, ok := tx.Statement.ConnPool.(*sql.Tx)
-		if !ok {
-			return errors.New("not a transaction")
+		sqlTx, err := kingbase.TxConn(tx)
+		if err != nil {
+			return err
 		}
 		ctx := context.Background()
 		cursor, err := kdriver.NewCursor(sqlTx, "users_cursor")
