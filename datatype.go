@@ -44,9 +44,6 @@ func (d *Dialector) DataTypeOf(field *schema.Field) string {
 	}
 
 	types := d.profile.types
-	if field.Name == "UserID" {
-		println("DEBUG DataTypeOf", field.Name, string(field.DataType), field.TagSettings["TYPE"], field.IndirectFieldType.String())
-	}
 
 	switch field.DataType {
 	case schema.Bool:
