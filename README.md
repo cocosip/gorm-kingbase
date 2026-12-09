@@ -30,6 +30,12 @@ error translation. The accepted and rejected SQL forms, and the cause of every k
 recorded in
 [docs/compatibility.md](docs/compatibility.md).
 
+The module now pins go-kingbase v0.1.3. The column-comment, unique-constraint, check-constraint and
+partial-index cases were added to the live suite afterwards and are marked `◐` (implemented, live
+verification pending) in the matrix: the recorded deployment refused the startup handshake
+(`startup: EOF`) on all four ports on 2026-12-09 with both v0.1.2 and v0.1.3, so the re-validation is
+environmental work, not a code change.
+
 ## Quick start
 
 ```go
@@ -77,7 +83,14 @@ documents). An external `Conn` requires a concrete `Mode`.
   migrate without extra tags. A `uint64` is therefore `bigint`: values above 2^63-1 are rejected by the
   server, never truncated. Use `type:decimal(p,0)` for an exact larger number.
 - **Index tags** (`index`, `uniqueIndex`, `gorm.Model`'s soft-delete index) are created with a separate
-  `CREATE INDEX` after the table, because PostgreSQL DDL has no inline `INDEX` clause.
+  `CREATE INDEX` after the table, because PostgreSQL DDL has no inline `INDEX` clause. The tag options
+  the server accepts are honored: `type:` (`USING <method>`), `where:` (a partial index), `option:` and
+  `comment:` (a separate `COMMENT ON INDEX`).
+- **Column comments** (`comment:` tag) are applied on create, on `AddColumn`, and by `AutoMigrate` when
+  they change (`COMMENT ON COLUMN`). An undeclared comment never removes an existing one.
+- **Constraints**: a single-column `unique` tag is created, and removed again when the tag goes away,
+  through `MigrateColumnUnique`; `check:` tags use GORM's `ALTER TABLE … ADD CONSTRAINT … CHECK` path.
+  Only constraints named by GORM's naming strategy are dropped, so a hand-named constraint is safe.
 - **String sizing** follows the tag first, then `DefaultStringSize`, then the mode's long-text type
   (`text` / `CLOB` / `longtext` / `nvarchar(max)`); there is no universal 191 limit.
 - **Identifiers** are always double quoted and never uppercased, so Oracle mode's case folding cannot
@@ -112,8 +125,9 @@ meta, err := kingbase.WithConn(db, func(_ context.Context, conn *sql.Conn) (kdri
 ```
 
 - `WithConn` reuses the connection a statement is already pinned to, or borrows one from a plain pool
-  and returns it. Inside a transaction it fails with `ErrTransactionConnection`: the owner uses the
-  current `*sql.Tx`, because a second connection would escape the transaction.
+  and returns it. Inside a transaction (including a `PrepareStmt` transaction) it fails with
+  `ErrTransactionConnection`: the owner uses `TxConn(tx)`, which returns the current `*sql.Tx`, because a
+  second connection would escape the transaction.
 - `COPY … FROM STDIN` runs on the transaction's `*sql.Tx` through `kdriver.CopyIn` (`Tx.Prepare`, one
   `Exec` per row, then a zero-argument `Exec` to finish). `COPY … TO STDOUT` is read with
   `conn.QueryContext`.
@@ -141,6 +155,7 @@ Requires Go 1.26.0 or newer.
 go build ./...
 go vet ./...
 go test ./... -count=1
+go test . -coverprofile=coverage.out && go tool cover -func=coverage.out | tail -1
 go test -tags=integration ./... -run '^$'   # compile the integration suite; needs no database
 gofmt -l .
 go mod tidy -diff
@@ -155,4 +170,3 @@ Live acceptance runs are explicit and local; each mode takes its own DSN
 
 Apache License 2.0 — see [LICENSE](LICENSE). The license matches the base driver
 [go-kingbase](https://github.com/cocosip/go-kingbase), which is also Apache-2.0.
-

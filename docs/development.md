@@ -141,8 +141,8 @@ Live acceptance changed four planned decisions, each because the server contradi
 | ID | Task | Scope | Dependencies | Acceptance | Status |
 | --- | --- | --- | --- | --- | --- |
 | G30 | Mode profiles | `modeProfile` table for all four modes: identity DDL, per-mode type spellings, driver-metadata aliases; selection from the resolved mode; an unknown mode fails closed; error text names the mode | G11, G17 | Unit tests: profile selection, fail-closed path, error message, per-mode DryRun snapshots (`TestModeSQLSnapshots`) | ✅ |
-| G31 | `DataTypeOf` (`oracle`) | Table in design.md §7: `boolean` for Bool with a documented rationale; `numeric(p,0)` sizing (the server reports NUMERIC, so the numeric spelling keeps the comparison exact); `VARCHAR2`/`CLOB`; `BLOB` (the mode has no RAW); `timestamptz(p)`; integral identity DDL | G16, G30 | Snapshot tests; live DDL and AutoMigrate in G38 | ✅ |
-| G32 | `DataTypeOf` (`mysql`) | Table in design.md §7: `tinyint`/`int`/`bigint`; `decimal(20,0)` for uint64; `longtext`; `varbinary(n)`/`blob`; `timestamptz(p)`; `boolean` for Bool (MySQL `BIT` is not `bool`) | G16, G30 | Snapshot tests; live DDL and AutoMigrate in G39 | ✅ |
+| G31 | `DataTypeOf` (`oracle`) | Table in design.md §7: `boolean` for Bool; integral widths `smallint`/`integer`/`bigint` for both signed and unsigned types (a numeric identity key is rejected, and a foreign key must match its key's type); `numeric(p,s)` for an exact decimal tag; `VARCHAR2`/`CLOB`; `BLOB` (the mode has no RAW); `timestamptz(p)`; integral identity DDL | G16, G30 | Snapshot tests; live DDL and AutoMigrate in G38 | ✅ |
+| G32 | `DataTypeOf` (`mysql`) | Table in design.md §7: `smallint`/`int`/`bigint` for Int and Uint (one spelling per width, so keys and foreign keys match); `decimal(p,s)` for an exact decimal tag; `longtext`; `varbinary(n)`/`blob`; `timestamptz(p)`; `boolean` for Bool (MySQL `BIT` is not a `bool`) | G16, G30 | Snapshot tests; live DDL and AutoMigrate in G39 | ✅ |
 | G33 | Pagination and locking | Verify the native `LIMIT`/`OFFSET` and `FOR UPDATE`/`FOR SHARE` forms per mode; no fallback builder unless the server rejects one | G17, G30 | DryRun snapshots per mode; **live: both forms accepted in all four modes, so no override was added** | ✅ |
 | G34 | Upsert (`oracle`) | Confirm `ON CONFLICT` acceptance live; a fallback was only needed if the server rejected it | G17, G30 | **Live: `ON CONFLICT DO UPDATE`/`DO NOTHING` accepted in Oracle mode; no `MERGE` builder needed** | ✅ |
 | G35 | Upsert (`mysql`) | Confirm `ON CONFLICT` live; the `ON DUPLICATE KEY UPDATE` fallback was only needed if `ON CONFLICT` was rejected | G17, G30 | **Live: `ON CONFLICT` accepted in MySQL mode; `ON DUPLICATE KEY UPDATE` is accepted too but unused** | ✅ |
@@ -189,6 +189,12 @@ Live acceptance changed four planned decisions, each because the server contradi
 | AutoMigrate | ✅ | ✅ | ✅ | ✅ | G18, G36, G37, G52 |
 | Error translation | ✅ | ✅ | ✅ | ✅ | G19 |
 | Extension bridge (COPY/cursor/listener) | ✅ | ✅ | ✅ | ✅ | G56 |
+| Column comments (`comment:`) | ◐ | ◐ | ◐ | ◐ | G60 |
+| Unique constraint diffing (`unique:`) | ◐ | ◐ | ◐ | ◐ | G61 |
+| Check constraints (`check:`) | ◐ | ◐ | ◐ | ◐ | G62 |
+| Index tag options (`type:`, `where:`, `comment:`, `option:`) | ◐ | ◐ | ◐ | ◐ | G63 |
+| `TxConn` + `PrepareStmt` transaction bridge | ◐ | ◐ | ◐ | ◐ | G64 |
+| Error translation `23514` | ◐ | ◐ | ◐ | ◐ | G65 |
 
 The extension bridge is mode-independent: its pool handling is verified offline with a real `*sql.DB`,
 `*sql.Conn` and `*sql.Tx` from a fake driver, and the driver features it exposes are verified by
@@ -204,6 +210,7 @@ Offline (no database, what CI runs):
 go build ./...
 go vet ./...
 go test ./... -count=1
+go test . -coverprofile=coverage.out && go tool cover -func=coverage.out | tail -1
 go test -tags=integration ./... -run '^$'   # compile the integration suite only
 gofmt -l .
 go mod tidy -diff
@@ -228,10 +235,21 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 ---
 
-All tasks are complete: the four modes, the matrix runner, the extension bridge and the release
-paperwork each carry a live or offline acceptance record in their row.
+## 8. Post-M3 hardening (2026-12-09)
 
+| ID | Task | Scope | Acceptance | Status |
+| --- | --- | --- | --- | --- |
+| G60 | Column comments | `ColumnTypes` reads `pg_description`; `CreateTable`/`AddColumn` emit `COMMENT ON COLUMN`; `MigrateColumn` applies a changed comment without re-running the type change; a comment is set, never cleared | Offline SQL and catalog tests pass; `Test*MigratorDDL` asserts the comment after create and after an update, and that a repeated `AutoMigrate` issues no `COMMENT`/`ALTER` | ✅ implemented, ◐ live |
+| G61 | Unique constraint diffing | `ColumnTypes` reports the GORM-named single-column unique constraint from `information_schema.table_constraints`/`key_column_usage`; `MigrateColumnUnique` creates and drops it; a hand-named constraint is left alone | Offline tests for the reported value and the emitted `ADD/DROP CONSTRAINT`; `Test*MigratorDDL` drops the tag and asserts the constraint is gone | ✅ implemented, ◐ live |
+| G62 | Check constraints | Reuse GORM's `HasConstraint`/`CreateConstraint` path (`ALTER TABLE … ADD CONSTRAINT … CHECK`); add a `check:` tag to the shaped live model | Offline `HasConstraint` compatibility is unchanged; `Test*MigratorDDL` asserts the constraint exists after `CreateTable` | ✅ implemented, ◐ live |
+| G63 | Index tag options | Override `CreateIndex`: `CREATE [UNIQUE] INDEX [CONCURRENTLY] … [USING <method>] (…) [option] [WHERE <predicate>]`, then `COMMENT ON INDEX` | Offline SQL snapshots for every option; `Test*MigratorDDL` asserts the partial predicate and the index comment through the catalog | ✅ implemented, ◐ live |
+| G64 | Transaction bridge | `WithConn` rejects `*gorm.PreparedStmtTX` with `ErrTransactionConnection`; new `TxConn` unwraps it and returns the `*sql.Tx`; COPY IN/cursor examples use it | Offline tests for both pool shapes; examples compile | ✅ implemented, ◐ live |
+| G65 | Error translation `23514` | Map check violations to `gorm.ErrCheckConstraintViolated` | Unit test for the mapped, unmatched and uncertain cases | ✅ implemented, ◐ live |
+| G66 | Catalog observability | A failed catalog query in `ColumnTypes` is logged through GORM's logger and the answers that arrived are kept | Unit test with a recording logger asserts every warning | ✅ implemented |
 
-
+The re-validation of the v0.1.3 pin is the open item: on 2026-12-09 the recorded deployment refused the
+startup handshake on all four ports (`kingbase: startup: EOF`) with both v0.1.2 and v0.1.3, so it was an
+environment failure. G60–G65 stay `◐` until one full live run passes; the assertions that would verify
+them are already part of `Test*MigratorDDL`.
 
 

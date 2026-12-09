@@ -10,14 +10,15 @@ carried here.
 | --- | --- |
 | Server | KingbaseES V009R001C010, `server_version` `12.1`, reported mode verified per connection |
 | Modes and ports | `oracle` 54321, `mysql` 54322, `sqlserver` 54323, `pg` 54324 (database `test`) |
-| Driver | `github.com/cocosip/go-kingbase` v0.1.2 |
+| Driver | `github.com/cocosip/go-kingbase` v0.1.3 (current pin; the run below used v0.1.2) |
 | GORM | `gorm.io/gorm` v1.31.2 |
 | Dialector | `github.com/cocosip/gorm-kingbase` (this module) |
-| Acceptance run | 2026-12-03, 22 integration cases per mode, 0 fail, 0 skip |
+| Last full acceptance run | 2026-12-03, go-kingbase v0.1.2, 22 integration cases per mode, 0 fail, 0 skip |
+| Re-validation after the v0.1.3 bump | **pending**: the deployment refused the startup handshake (`kingbase: startup: EOF`) on all four ports on 2026-12-09, with both v0.1.2 and v0.1.3, so the failure is environmental, not a driver regression |
 
 ## Feature × mode
 
-`✅` verified live · `—` not applicable · `☐` not implemented.
+`✅` verified live · `◐` implemented, live verification pending · `—` not applicable · `☐` not implemented.
 
 | Feature | `pg` | `oracle` | `mysql` | `sqlserver` | How it was verified |
 | --- | --- | --- | --- | --- | --- |
@@ -46,6 +47,11 @@ carried here.
 | `WithoutReturning` insert | ✅ | ✅ | ✅ | ✅ | `Test*WithoutReturning`: no statement carries `RETURNING`, and `get_last_insert_id` recovers the key in every mode |
 | Index tags in `CreateTable` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` plus `Test*Associations` (the soft-delete index) |
 | Migrator surface: `GetTables`, `TableType`, views, constraints, column DDL, rename | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` |
+| Column comments (`comment:` tag) on create, add and migrate | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (shaped table); unit tests pin the emitted `COMMENT ON COLUMN` |
+| Single-column `unique` constraint creation and removal on an existing table | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (the shaped table drops the tag and the constraint must go) |
+| Check constraints (`check:` tag) through `HasConstraint`/`CreateConstraint` | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (the shaped table declares `kb_it_name_checker`) |
+| Index tag options: `type:`, `where:`, `comment:`, `option:` | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (partial index and its comment); unit tests pin the SQL |
+| `WithConn`/`TxConn` inside `PrepareStmt` transactions | ◐ | ◐ | ◐ | ◐ | offline unit tests cover `*gorm.PreparedStmtTX`; the bridge is mode-independent |
 
 The `WithConn` extension bridge (COPY, cursors, listeners, `sql.Out`, per-connection metadata) is
 mode-independent: its pool handling is verified offline against real `*sql.DB`/`*sql.Conn`/`*sql.Tx`
@@ -163,9 +169,13 @@ everywhere, so no mode needs a clause override.
 Verified in all four modes: `CREATE TABLE`, `ALTER TABLE … ADD <col> <type>` (the generic migrator's form
 without the `COLUMN` keyword; SQL Server mode rejects `ADD COLUMN`), `ALTER TABLE … DROP COLUMN`,
 `ALTER TABLE … ALTER COLUMN <col> TYPE <type>`, `ALTER TABLE … RENAME COLUMN`, `ALTER TABLE … ADD/DROP
-CONSTRAINT`, `COMMENT ON COLUMN`, `CREATE [UNIQUE] INDEX`, `ALTER INDEX … RENAME TO`, `DROP INDEX [IF
-EXISTS]`, `ALTER TABLE … RENAME TO`, and `ALTER TABLE … ALTER COLUMN <col> SET/DROP NOT NULL` or
-`SET/DROP DEFAULT`.
+CONSTRAINT`, `CREATE [UNIQUE] INDEX`, `ALTER INDEX … RENAME TO`, `DROP INDEX [IF EXISTS]`, `ALTER TABLE …
+RENAME TO`, and `ALTER TABLE … ALTER COLUMN <col> SET/DROP NOT NULL` or `SET/DROP DEFAULT`.
+
+The forms added after the v0.1.2 run are implemented and pinned by offline tests, with live verification
+pending (see the re-validation note above): `COMMENT ON COLUMN`, `COMMENT ON INDEX`, `CREATE [UNIQUE]
+INDEX [CONCURRENTLY] … [USING <method>] (…) [option] [WHERE <predicate>]`, and `CREATE INDEX` followed by
+`COMMENT ON INDEX` for an index comment.
 
 `information_schema.tables/columns/table_constraints`, `pg_indexes` and the `pg_index`/`pg_attribute`
 joins all resolve in every mode, so the migrator has no per-mode catalog branch. The facts a
@@ -189,6 +199,18 @@ default value — come from `pg_attribute.atttypmod`, `information_schema.column
   identity columns (`SQLSTATE 22023`). A non-identity `uint64` column keeps the full 20 digits.
 - **No built-in type catalog for arrays or named types.** An array column needs an explicit `type:` tag;
   AutoMigrate never creates arrays, named types or extensions.
+- **Catalog lookups are scoped to `current_schema()`.** A `TableName()` that returns
+  `schema.table` is not honored by the migrator: `HasTable`, `ColumnTypes`, the index queries and
+  `TableType` all resolve the bare table name in the current schema. Use one schema per `*gorm.DB`
+  (`search_path`) for now.
+- **Index introspection is limited to what `gorm.Index` can express**: name, uniqueness, primary-key flag
+  and column names. The access method, partial predicate, sort order and index comment are not exposed
+  (the interface has no comment field); the comment is still created.
+- **A column comment is set, never cleared.** Removing a `comment:` tag leaves the comment in the
+  database, matching GORM's PostgreSQL driver; a comment added directly in the database therefore
+  survives AutoMigrate.
+- **Only GORM-named single-column unique constraints are diffed.** A constraint whose name was chosen by
+  hand is left untouched, because the drop path can only address the name the naming strategy builds.
 - **`WithoutReturning` relies on the driver's opt-in `LastInsertId`** (`get_last_insert_id=true`), which
   recovers one generated key per statement in every mode. A batch create therefore fails closed with the
   driver's typed error and GORM rolls the statement back, rather than writing rows without keys;
