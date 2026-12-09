@@ -304,12 +304,13 @@ func (d *Dialector) Explain(sql string, vars ...interface{}) string {
 
 // SavePoint implements gorm.SavePointerDialectorInterface.
 func (d *Dialector) SavePoint(tx *gorm.DB, name string) error {
-	tx.Exec("SAVEPOINT " + kdriver.QuoteIdentifier(name))
-	return tx.Error
+	// The error is read from the Exec result, not from tx: GORM clones the
+	// statement for a chain call, so a failed statement only reports on the
+	// returned handle and tx.Error would always stay nil.
+	return tx.Exec("SAVEPOINT " + kdriver.QuoteIdentifier(name)).Error
 }
 
 // RollbackTo implements gorm.SavePointerDialectorInterface.
 func (d *Dialector) RollbackTo(tx *gorm.DB, name string) error {
-	tx.Exec("ROLLBACK TO SAVEPOINT " + kdriver.QuoteIdentifier(name))
-	return tx.Error
+	return tx.Exec("ROLLBACK TO SAVEPOINT " + kdriver.QuoteIdentifier(name)).Error
 }
