@@ -55,6 +55,13 @@ jobs:
       - name: Race tests with coverage
         if: matrix.os == 'ubuntu-latest'
         run: go test -race -coverprofile=coverage.out -covermode=atomic . -count=1 -timeout 5m
+      - name: Check coverage threshold
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          total=$(go tool cover -func=coverage.out | tail -n 1 | awk '{print $NF}' | tr -d '%')
+          echo "coverage: ${total}%"
+          awk "BEGIN {exit !(${total} >= 90)}"
       - name: Upload coverage
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v7
