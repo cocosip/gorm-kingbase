@@ -14,6 +14,7 @@ import (
 const (
 	sqlStateUniqueViolation     = "23505"
 	sqlStateForeignKeyViolation = "23503"
+	sqlStateCheckViolation      = "23514"
 )
 
 // Translate implements gorm.ErrorTranslator. Unmatched and non-driver errors are
@@ -37,6 +38,8 @@ func (d *Dialector) Translate(err error) error {
 			return gorm.ErrDuplicatedKey
 		case sqlStateForeignKeyViolation:
 			return gorm.ErrForeignKeyViolated
+		case sqlStateCheckViolation:
+			return gorm.ErrCheckConstraintViolated
 		}
 	}
 

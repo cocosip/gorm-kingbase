@@ -22,6 +22,11 @@ func TestTranslate(t *testing.T) {
 		t.Fatalf("foreign key violation translated to %v, want gorm.ErrForeignKeyViolated", got)
 	}
 
+	check := &kdriver.Error{Code: sqlStateCheckViolation, Message: "check"}
+	if got := dialector.Translate(check); got != gorm.ErrCheckConstraintViolated {
+		t.Fatalf("check violation translated to %v, want gorm.ErrCheckConstraintViolated", got)
+	}
+
 	wrapped := fmt.Errorf("create user: %w", duplicate)
 	if got := dialector.Translate(wrapped); got != gorm.ErrDuplicatedKey {
 		t.Fatalf("wrapped unique violation translated to %v, want gorm.ErrDuplicatedKey", got)
