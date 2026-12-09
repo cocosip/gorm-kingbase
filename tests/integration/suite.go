@@ -727,11 +727,36 @@ type kbDDLBig struct {
 
 func (kbDDLBig) TableName() string { return ddlTable }
 
+const ddlShapedTable = "kb_it_ddl_shaped"
+
+// kbDDLShaped exercises the migrator forms the generic implementation cannot
+// spell: column comments, a unique constraint, a check constraint, a partial
+// index and the index comment.
+type kbDDLShaped struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:50;comment:display name;check:kb_it_name_checker,name <> ''"`
+	Email string `gorm:"size:80;unique;comment:contact address"`
+	Tag   string `gorm:"size:20;index:kb_it_ddl_partial,where:tag <> '';comment:index comment"`
+}
+
+func (kbDDLShaped) TableName() string { return ddlShapedTable }
+
+// kbDDLShapedUpdated drops the unique tag and renames a comment, so the drop and
+// comment-update paths run against a table that already exists.
+type kbDDLShapedUpdated struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:50;comment:renamed display name;check:kb_it_name_checker,name <> ''"`
+	Email string `gorm:"size:80;comment:contact address"`
+	Tag   string `gorm:"size:20;index:kb_it_ddl_partial,where:tag <> '';comment:index comment"`
+}
+
+func (kbDDLShapedUpdated) TableName() string { return ddlShapedTable }
+
 func runMigratorDDL(t *testing.T, env string) {
 	t.Helper()
 	db := open(t, env)
 
-	drop := func() { _ = db.Migrator().DropTable(ddlTable, ddlTable+"_renamed") }
+	drop := func() { _ = db.Migrator().DropTable(ddlTable, ddlTable+"_renamed", ddlShapedTable) }
 	drop()
 	t.Cleanup(drop)
 
@@ -815,6 +840,52 @@ func runMigratorDDL(t *testing.T, env string) {
 	if !db.Migrator().HasTable(ddlTable + "_renamed") {
 		t.Fatal("renamed table missing")
 	}
+
+	runShapedMigratorDDL(t, env, db)
+}
+
+// runShapedMigratorDDL covers the forms the generic migrator cannot spell:
+// column comments, unique and check constraints, and a partial index.
+func runShapedMigratorDDL(t *testing.T, env string, db *gorm.DB) {
+	t.Helper()
+
+	if err := db.Migrator().CreateTable(&kbDDLShaped{}); err != nil {
+		t.Fatalf("CreateTable shaped: %v", err)
+	}
+	assertColumnComment(t, db, ddlShapedTable, "name", "display name")
+	assertColumnComment(t, db, ddlShapedTable, "email", "contact address")
+	assertIndexComment(t, db, "kb_it_ddl_partial", "index comment")
+	if predicate := indexPredicate(t, db, "kb_it_ddl_partial"); !strings.Contains(predicate, "tag") {
+		t.Fatalf("partial index predicate = %q, want the WHERE clause recorded", predicate)
+	}
+	uniqueEmail := db.NamingStrategy.UniqueName(ddlShapedTable, "email")
+	if !db.Migrator().HasConstraint(&kbDDLShaped{}, uniqueEmail) {
+		t.Fatalf("unique constraint %s missing", uniqueEmail)
+	}
+	if !db.Migrator().HasConstraint(&kbDDLShaped{}, "kb_it_name_checker") {
+		t.Fatal("check constraint missing")
+	}
+
+	if err := db.AutoMigrate(&kbDDLShapedUpdated{}); err != nil {
+		t.Fatalf("AutoMigrate shaped update: %v", err)
+	}
+	assertColumnComment(t, db, ddlShapedTable, "name", "renamed display name")
+	if db.Migrator().HasConstraint(&kbDDLShapedUpdated{}, uniqueEmail) {
+		t.Fatal("unique constraint still exists after the tag was removed")
+	}
+
+	// The comment statements must not repeat once the catalog agrees.
+	recorder := &sqlRecorder{}
+	stable := openConfig(t, env, nil, gorm.Config{Logger: recorder})
+	if err := stable.AutoMigrate(&kbDDLShapedUpdated{}); err != nil {
+		t.Fatalf("repeated AutoMigrate shaped: %v", err)
+	}
+	for _, stmt := range recorder.stmts {
+		upper := strings.ToUpper(strings.TrimSpace(stmt))
+		if strings.HasPrefix(upper, "COMMENT") || strings.HasPrefix(upper, "ALTER") {
+			t.Fatalf("repeated AutoMigrate issued %q", stmt)
+		}
+	}
 }
 
 func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want int64) {
@@ -834,6 +905,52 @@ func assertColumnLength(t *testing.T, db *gorm.DB, table, column string, want in
 		return
 	}
 	t.Fatalf("column %s missing", column)
+}
+
+func assertColumnComment(t *testing.T, db *gorm.DB, table, column, want string) {
+	t.Helper()
+	types, err := db.Migrator().ColumnTypes(table)
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	for _, columnType := range types {
+		if columnType.Name() != column {
+			continue
+		}
+		comment, ok := columnType.Comment()
+		if !ok || comment != want {
+			t.Fatalf("column %s comment = %q (ok=%v), want %q", column, comment, ok, want)
+		}
+		return
+	}
+	t.Fatalf("column %s missing", column)
+}
+
+func indexPredicate(t *testing.T, db *gorm.DB, index string) string {
+	t.Helper()
+	var predicate string
+	if err := db.Raw(`
+SELECT COALESCE(pg_get_expr(ix.indpred, ix.indrelid), '')
+FROM pg_index AS ix
+JOIN pg_class AS i ON i.oid = ix.indexrelid
+WHERE i.relname = ?`, index).Scan(&predicate).Error; err != nil {
+		t.Fatalf("read index predicate: %v", err)
+	}
+	return predicate
+}
+
+func assertIndexComment(t *testing.T, db *gorm.DB, index, want string) {
+	t.Helper()
+	var comment string
+	if err := db.Raw(`
+SELECT COALESCE(obj_description(c.oid, 'pg_class'), '')
+FROM pg_class AS c
+WHERE c.relname = ?`, index).Scan(&comment).Error; err != nil {
+		t.Fatalf("read index comment: %v", err)
+	}
+	if comment != want {
+		t.Fatalf("index %s comment = %q, want %q", index, comment, want)
+	}
 }
 
 func modeOf(db *gorm.DB) kdriver.CompatibilityMode {
