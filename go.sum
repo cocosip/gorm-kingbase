@@ -1,5 +1,5 @@
-github.com/cocosip/go-kingbase v0.1.2 h1:LO9SbMlNeIuAWmofuQ/3HPp+i8x5F6coZvJVldzf3QQ=
-github.com/cocosip/go-kingbase v0.1.2/go.mod h1:aMr+lGls1bBZM92x6C+f4ysyR0zE4zO03RBSPMFTxYE=
+github.com/cocosip/go-kingbase v0.1.3 h1:fEwyiQ6ZdU0jFM/jq8ohcqjC3lP/VQBdO98VtWFellQ=
+github.com/cocosip/go-kingbase v0.1.3/go.mod h1:aMr+lGls1bBZM92x6C+f4ysyR0zE4zO03RBSPMFTxYE=
 github.com/jinzhu/inflection v1.0.0 h1:K317FqzuhWc8YvSVlFMCCUb36O/S9MCKRDI7QkRKD/E=
 github.com/jinzhu/inflection v1.0.0/go.mod h1:h+uFLlag+Qp1Va5pdKtLDYj+kHp5pxUVkryuEj+Srlc=
 github.com/jinzhu/now v1.1.5 h1:/o9tlHleP7gOFmsnYNz3RGnqzefHA47wQpKrrdTIwXQ=
