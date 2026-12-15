@@ -95,10 +95,11 @@ documents). An external `Conn` requires a concrete `Mode`.
   rename a column; a caller-supplied `NamingStrategy` is left untouched. Every quoted segment, including
   a pre-quoted or multi-byte name, is truncated to the server's 63-byte limit without splitting a UTF-8
   character, and catalog lookups use the same truncated name. A schema-qualified `TableName()`
-  (`schema.table`) is honored by the migrator and its catalog queries.
+  (`schema.table`) is honored by the migrator and its catalog queries; pre-quoted segments and names
+  containing spaces are resolved from GORM's quoted table expression before catalog values are bound.
 - **Prepared statements**: when `PrepareStmt: true`, GORM's statement cache is reset after column DDL
-  (`CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn`, `RenameColumn`), so a cached statement never
-  describes the old table shape.
+  (`CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn`, `RenameColumn`) and after `DropTable`, so a
+  cached statement never describes the old table shape.
 - **`WithoutReturning`** is only for proxies that reject `RETURNING`; key population then depends on the
   driver's opt-in `get_last_insert_id`, which recovers a key on the same connection in every mode but
   cannot populate batch inserts.

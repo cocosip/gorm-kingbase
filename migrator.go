@@ -37,18 +37,21 @@ type tableRef struct {
 
 // tableRefOf resolves the schema and table of a statement. GORM moves a
 // schema-qualified table into TableExpr (`"schema"."table"`) and leaves Table
-// bare, so both spellings are checked. A qualified value passed as a string
-// (Migrator().HasTable("other.users")) keeps the dot in Table.
+// bare, so the already-quoted expression is parsed first: it carries pre-quoted
+// segments and names with spaces correctly. A qualified value passed as a
+// string (Migrator().HasTable("other.users")) keeps the dot in Table.
 func tableRefOf(stmt *gorm.Statement) tableRef {
 	full := stmt.Table
 	if stmt.Schema != nil && stmt.Schema.Table != "" {
 		full = stmt.Schema.Table
 	}
-	schema, table := splitTableName(full)
-	if schema == "" && stmt.TableExpr != nil {
-		if s, t, ok := splitQuotedTableExpr(stmt.TableExpr.SQL); ok {
-			schema, table = s, t
-		}
+	schema, table := "", ""
+	parsed := false
+	if stmt.TableExpr != nil {
+		schema, table, parsed = splitQuotedTableExpr(stmt.TableExpr.SQL)
+	}
+	if !parsed {
+		schema, table = splitTableName(full)
 	}
 	if table == "" {
 		table = stmt.Table
@@ -63,12 +66,15 @@ func tableRefOf(stmt *gorm.Statement) tableRef {
 // splitTableName splits one schema-qualified name. More than one dot is left
 // alone: the caller has a name this migrator cannot qualify safely.
 func splitTableName(name string) (schema, table string) {
+	if s, t, ok := splitQuotedTableExpr(name); ok {
+		return s, t
+	}
 	if strings.Count(name, ".") == 1 {
 		if i := strings.IndexByte(name, '.'); i > 0 && i < len(name)-1 {
-			return name[:i], name[i+1:]
+			return unquoteIdentifier(name[:i]), unquoteIdentifier(name[i+1:])
 		}
 	}
-	return "", name
+	return "", unquoteIdentifier(name)
 }
 
 // splitQuotedTableExpr extracts the schema and table from the quoted
@@ -86,23 +92,38 @@ func splitQuotedTableExpr(expr string) (schema, table string, ok bool) {
 }
 
 func cutQuotedIdentifier(s string) (value, rest string, ok bool) {
-	if len(s) < 2 || s[0] != '"' {
+	if len(s) < 2 {
+		return "", "", false
+	}
+	closer := s[0]
+	if closer == '[' {
+		closer = ']'
+	} else if closer != '"' && closer != '`' {
 		return "", "", false
 	}
 	var b strings.Builder
 	for i := 1; i < len(s); i++ {
-		if s[i] != '"' {
+		if s[i] != closer {
 			b.WriteByte(s[i])
 			continue
 		}
-		if i+1 < len(s) && s[i+1] == '"' {
-			b.WriteByte('"')
+		if i+1 < len(s) && s[i+1] == closer {
+			b.WriteByte(closer)
 			i++
 			continue
 		}
 		return b.String(), s[i+1:], true
 	}
 	return "", "", false
+}
+
+// unquoteIdentifier removes the driver's pre-quoted spelling without changing
+// an unquoted name. Catalog values are bare identifiers, never quoted ones.
+func unquoteIdentifier(part string) string {
+	if value, rest, ok := cutQuotedIdentifier(part); ok && rest == "" {
+		return value
+	}
+	return part
 }
 
 // schemaCondition returns the catalog predicate for a schema column and the
@@ -122,6 +143,19 @@ func (r tableRef) qualifiedName() string {
 		return r.table
 	}
 	return r.schema + "." + r.table
+}
+
+// quotedName renders the resolved schema and table as quoted SQL. A probe must
+// not hand GORM an unquoted dotted string: names with spaces or quotes would
+// then be parsed as raw SQL.
+func (r tableRef) quotedName() string {
+	var b strings.Builder
+	if r.schema != "" {
+		writeIdentifier(&b, r.schema)
+		_ = b.WriteByte('.')
+	}
+	writeIdentifier(&b, r.table)
+	return b.String()
 }
 
 // Migrator implements gorm.Dialector.
@@ -181,6 +215,7 @@ func (m Migrator) DropTable(values ...interface{}) error {
 			return err
 		}
 	}
+	m.resetPreparedStmts()
 	return nil
 }
 
@@ -410,7 +445,7 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 		ref = tableRefOf(stmt)
 		// Address the qualified table explicitly; GORM's generic probe uses the
 		// bare stmt.Table and would read the current schema instead.
-		rows, err := m.DB.Session(&gorm.Session{}).Table(ref.qualifiedName()).Limit(1).Rows()
+		rows, err := m.DB.Session(&gorm.Session{}).Table(ref.quotedName()).Limit(1).Rows()
 		if err != nil {
 			return err
 		}
@@ -862,6 +897,7 @@ WHERE `+schemaCondition+` AND table_name = ? AND column_name = ?`,
 // with a syntax error (SQLSTATE 42601) in three of the four modes, so the
 // statements the server accepts are spelled here.
 func (m Migrator) AlterColumn(value interface{}, field string) error {
+	typeChanged := false
 	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
 		if stmt.Schema == nil {
 			return fmt.Errorf("failed to look up field with name: %s", field)
@@ -887,13 +923,14 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 			table, column, columnType).Error; err != nil {
 			return err
 		}
+		typeChanged = true
 		if defaultValue := m.defaultClause(schemaField); defaultValue != "" {
 			return m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? SET DEFAULT "+defaultValue,
 				table, column).Error
 		}
 		return nil
 	})
-	if err == nil {
+	if typeChanged {
 		m.resetPreparedStmts()
 	}
 	return err
@@ -994,7 +1031,7 @@ func (m Migrator) GetTables() ([]string, error) {
 SELECT c.relname
 FROM pg_catalog.pg_class AS c
 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'f')
 ORDER BY c.relname`).Scan(&tables).Error
 	return tables, err
 }
@@ -1011,6 +1048,7 @@ func (m Migrator) HasColumn(value interface{}, field string) bool {
 				name = f.DBName
 			}
 		}
+		name = truncateIdentifier(name)
 		schemaCondition, schemaArgs := ref.schemaCondition("table_schema")
 		return m.DB.Raw(
 			"SELECT count(*) FROM information_schema.columns WHERE "+schemaCondition+" AND table_name = ? AND column_name = ?",
@@ -1049,11 +1087,29 @@ func (m Migrator) HasConstraint(value interface{}, name string) bool {
 // model drops its constraint in the named schema.
 func (m Migrator) DropConstraint(value interface{}, name string) error {
 	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
-		if constraint, _ := m.GuessConstraintInterfaceAndTable(stmt, name); constraint != nil {
+		ref := tableRefOf(stmt)
+		constraint, table := m.GuessConstraintInterfaceAndTable(stmt, name)
+		if constraint != nil {
 			name = constraint.GetName()
 		}
+		tableSchema, tableName := splitTableName(table)
+		tableName = truncateIdentifier(tableName)
+		var target interface{}
+		if table == "" || (tableName == ref.table &&
+			(tableSchema == "" || truncateIdentifier(tableSchema) == ref.schema)) {
+			// A constraint on the model's own table keeps its schema-qualified
+			// table expression.
+			target = m.CurrentTable(stmt)
+		} else {
+			// GORM reports the child table for a has-one/has-many constraint and
+			// the join table for a many-to-many constraint.
+			target = clause.Expr{SQL: tableRef{
+				schema: truncateIdentifier(tableSchema),
+				table:  tableName,
+			}.quotedName()}
+		}
 		return m.DB.Exec("ALTER TABLE ? DROP CONSTRAINT ?",
-			m.CurrentTable(stmt), clause.Column{Name: truncateIdentifier(name)}).Error
+			target, clause.Column{Name: truncateIdentifier(name)}).Error
 	})
 }
 
@@ -1252,7 +1308,7 @@ SELECT n.nspname AS table_schema, c.relname AS table_name,
        END AS table_type
 FROM pg_catalog.pg_class AS c
 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-WHERE `+schemaCondition+` AND c.relname = ?`,
+WHERE `+schemaCondition+` AND c.relname = ? AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`,
 			append(schemaArgs, ref.table)...).
 			Row().Scan(&tableType.SchemaValue, &tableType.NameValue, &tableType.TypeValue); err != nil {
 			return err

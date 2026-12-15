@@ -53,8 +53,8 @@ carried here.
 | Check constraints (`check:` tag) through `HasConstraint`/`CreateConstraint` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` (the shaped table declares `kb_it_name_checker`) |
 | Index tag options: `type:`, `where:`, `comment:`, `option:` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` (partial index and its comment); unit tests pin the SQL |
 | `WithConn`/`TxConn` inside `PrepareStmt` transactions | ✅ | ✅ | ✅ | ✅ | `Test*PrepareStmt`; offline unit tests cover `*gorm.PreparedStmtTX` |
-| Schema-qualified `TableName()` through migrator DDL and catalog queries | ✅ | ✅ | ✅ | ✅ | `Test*SchemaQualified`; offline schema catalog tests pin every query |
-| Prepared-statement cache reset after column DDL | ✅ | ✅ | ✅ | ✅ | `Test*PreparedMigration`; offline `TestMigratorResetsPreparedStatements` |
+| Schema-qualified `TableName()` through migrator DDL and catalog queries | ✅ | ✅ | ✅ | ✅ | `Test*SchemaQualified`; offline schema catalog tests pin every query, including pre-quoted and spaced names |
+| Prepared-statement cache reset after DDL | ✅ | ✅ | ✅ | ✅ | `Test*PreparedMigration` live smoke; offline `TestMigratorResetsPreparedStatements` pins the cache reset |
 | Prepared handle survives `DEALLOCATE ALL` | ✅ | ✅ | ✅ | ✅ | `Test*PreparedReprepare` (go-kingbase v0.2.0) |
 | Session state reset on pool checkout | ✅ | ✅ | ✅ | ✅ | `Test*SessionReset` (go-kingbase v0.2.0) |
 | Extension bridge live: `WithConn`, `TxConn`, COPY text/binary, cursor | ✅ | ✅ | ✅ | ✅ | `Test*ExtensionBridge`; offline unit tests pin the pool shapes |

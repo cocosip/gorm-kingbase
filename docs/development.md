@@ -3,8 +3,9 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 38 / 38 M-phase tasks completed. Post-M3 hardening G60–G74 is implemented and
-live-verified on 2026-12-15 against the TLS-enabled KingbaseES deployment (go-kingbase v0.2.0).**
+**Current progress: 38 / 38 M-phase tasks completed. Post-M3 hardening G60–G74 is implemented;
+G60–G68, G70, G73 and G74 are live-verified on 2026-12-15 against the TLS-enabled KingbaseES deployment
+(go-kingbase v0.2.0), while G69/G71/G72 are offline-verified.**
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
@@ -265,7 +266,7 @@ The v0.2.0 re-validation ran on 2026-12-15 against the TLS-enabled KingbaseES V0
 
 | ID | Task | Scope | Acceptance | Status |
 | --- | --- | --- | --- | --- |
-| G67 | Schema-qualified tables | Split `schema.table` / GORM's `TableExpr` into schema and bare table; bind the schema in every catalog query (`HasTable`, `HasColumn`, `HasConstraint`, `ColumnTypes`, comments, unique constraints, lengths, defaults, nullability, indexes, `TableType`); qualify DDL (`CreateIndex` comment, `DropIndex`, `RenameIndex`, `DropConstraint`) and use the full table spelling for GORM constraint names | Offline `migrator_schema_test.go` pins every query and DDL; `Test*SchemaQualified` exercises AutoMigrate, catalog lookups, CRUD and a stable repeated AutoMigrate live | ✅ implemented, live |
+| G67 | Schema-qualified tables | Split `schema.table` / GORM's `TableExpr` into schema and bare table (decoding pre-quoted segments); bind the schema in every catalog query (`HasTable`, `HasColumn`, `HasConstraint`, `ColumnTypes`, comments, unique constraints, lengths, defaults, nullability, indexes, `TableType`); qualify DDL (`CreateIndex` comment, `DropIndex`, `RenameIndex`, `DropConstraint`) and use the full table spelling for GORM constraint names | Offline `migrator_schema_test.go` pins every query and DDL, pre-quoted/spaced names, and relationship constraint tables; `Test*SchemaQualified` exercises AutoMigrate, catalog lookups, CRUD and a stable repeated AutoMigrate live | ✅ implemented, live |
 | G68 | Prepared-statement cache reset | Reset `*gorm.PreparedStmtDB` after `CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn` and `RenameColumn` | Offline `TestMigratorResetsPreparedStatements`; `Test*PreparedMigration` adds a column after warming the cache and re-queries/inserts | ✅ implemented, live |
 | G69 | Identifier truncation edges | Truncate pre-quoted segments while preserving quote style/escaping; cut at a UTF-8 boundary; truncate table names in `GetIndexes`, `columnNamesByAttnum` and `TableType` | Offline `TestQuoteTo` cases and `TestCatalogLookupsTruncateLongTableNames` | ✅ implemented |
 | G70 | Error translation `42703` | Map undefined column to `gorm.ErrInvalidField` | Offline `TestTranslate`; live assertion in `Test*ErrorTranslation` (also `23514` check violation) | ✅ implemented, live |

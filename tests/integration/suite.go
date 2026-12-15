@@ -2001,12 +2001,13 @@ func runSchemaQualified(t *testing.T, env string) {
 
 	schemaTestName = fmt.Sprintf("kb_it_schema_%d", time.Now().UnixNano())
 	schema := schemaTestName
+	qualifiedTable := schema + "." + schemaTestTable
 	quotedSchema := kdriver.QuoteIdentifier(schema)
 	if err := db.Exec("CREATE SCHEMA " + quotedSchema).Error; err != nil {
 		t.Fatalf("CREATE SCHEMA %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
-		if err := db.Migrator().DropTable(&kbSchemaUser{}); err != nil {
+		if err := db.Migrator().DropTable(qualifiedTable); err != nil {
 			t.Logf("cleanup: drop schema table: %v", err)
 		}
 		if err := db.Exec("DROP SCHEMA " + quotedSchema).Error; err != nil {

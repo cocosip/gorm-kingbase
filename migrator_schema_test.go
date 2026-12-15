@@ -71,6 +71,104 @@ func TestTableRef(t *testing.T) {
 	if plain.schema != "" || plain.table != "schema_users" || plain.qualifiedName() != "schema_users" {
 		t.Fatalf("plain ref = %+v", plain)
 	}
+
+	quoted := tableRefOf(&gorm.Statement{
+		Table:     `"my users"`,
+		TableExpr: &clause.Expr{SQL: `"audit"."my users"`},
+	})
+	if quoted.schema != "audit" || quoted.table != "my users" {
+		t.Fatalf("quoted ref = %+v", quoted)
+	}
+	if quoted.quotedName() != `"audit"."my users"` {
+		t.Fatalf("quotedName = %q", quoted.quotedName())
+	}
+
+	backtick := tableRefOf(&gorm.Statement{
+		Table:     "users",
+		TableExpr: &clause.Expr{SQL: "`audit`.`quoted``users`"},
+	})
+	if backtick.schema != "audit" || backtick.table != "quoted`users" {
+		t.Fatalf("backtick ref = %+v", backtick)
+	}
+
+	preQuotedString := tableRefOf(&gorm.Statement{Table: `"audit"."my users"`})
+	if preQuotedString.schema != "audit" || preQuotedString.table != "my users" {
+		t.Fatalf("pre-quoted string ref = %+v", preQuotedString)
+	}
+}
+
+type spacedSchemaUser struct {
+	ID uint64
+}
+
+func (spacedSchemaUser) TableName() string { return `"audit"."my users"` }
+
+func TestQuotedAndSpacedSchemaCatalogQueries(t *testing.T) {
+	pool := &scriptedPool{answers: []scriptedAnswer{
+		{
+			match:   "c.relkind IN ('r', 'p')",
+			columns: []scriptedColumn{{name: "count", typeName: "int8"}},
+			rows:    [][]driver.Value{{int64(1)}},
+		},
+		{
+			match:   "SELECT count(*) FROM information_schema.columns WHERE table_schema = ?",
+			columns: []scriptedColumn{{name: "count", typeName: "int8"}},
+			rows:    [][]driver.Value{{int64(1)}},
+		},
+		{
+			match:   `SELECT * FROM "audit"."my users"`,
+			columns: []scriptedColumn{{name: "id", typeName: "int8"}},
+			rows:    [][]driver.Value{{int64(1)}},
+		},
+		{
+			match: "SELECT column_name, is_nullable, column_default",
+			columns: []scriptedColumn{
+				{name: "column_name", typeName: "name"},
+				{name: "is_nullable", typeName: "text"},
+				{name: "column_default", typeName: "text"},
+			},
+			rows: [][]driver.Value{{"id", "NO", nil}},
+		},
+		{
+			match:   "SELECT a.attname, pd.description",
+			columns: []scriptedColumn{{name: "attname", typeName: "name"}, {name: "description", typeName: "text"}},
+			rows:    [][]driver.Value{{"id", nil}},
+		},
+		{
+			match: "SELECT kcu.column_name, kcu.constraint_name",
+			columns: []scriptedColumn{
+				{name: "column_name", typeName: "name"},
+				{name: "constraint_name", typeName: "name"},
+			},
+		},
+	}}
+	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+
+	if !migrator.HasTable(&spacedSchemaUser{}) {
+		t.Fatal("HasTable = false for the quoted and spaced model")
+	}
+	if !migrator.HasColumn(&spacedSchemaUser{}, "ID") {
+		t.Fatal("HasColumn = false for the quoted and spaced model")
+	}
+	if _, err := migrator.ColumnTypes(&spacedSchemaUser{}); err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+
+	statements := pool.recorded()
+	if got := statements[0].args; len(got) != 2 || got[0] != "audit" || got[1] != "my users" {
+		t.Fatalf("HasTable args = %v, want [audit my users]", got)
+	}
+	if got := statements[1].args; len(got) != 3 || got[0] != "audit" || got[1] != "my users" || got[2] != "id" {
+		t.Fatalf("HasColumn args = %v, want [audit my users id]", got)
+	}
+	if !strings.Contains(statements[2].query, `SELECT * FROM "audit"."my users"`) {
+		t.Fatalf("ColumnTypes probe = %q", statements[2].query)
+	}
+	for _, statement := range statements[3:] {
+		if !hasArg(statement.args, "my users") || !hasArg(statement.args, "audit") {
+			t.Fatalf("catalog query %q args = %v, want decoded schema and table", statement.query, statement.args)
+		}
+	}
 }
 
 func TestCatalogQueriesUseQualifiedSchema(t *testing.T) {
@@ -409,6 +507,62 @@ func TestDropTableUsesCascadeAndQualifiedTable(t *testing.T) {
 	queries := strings.Join(pool.executed(), "\n")
 	if !strings.Contains(queries, `DROP TABLE IF EXISTS "audit"."schema_users" CASCADE`) {
 		t.Fatalf("DROP TABLE SQL = %q", queries)
+	}
+}
+
+type constraintParent struct {
+	ID       uint64            `gorm:"primaryKey"`
+	Children []constraintChild `gorm:"foreignKey:ParentID"`
+}
+
+type constraintChild struct {
+	ID       uint64 `gorm:"primaryKey"`
+	ParentID uint64
+}
+
+type constraintTeam struct {
+	ID      uint64             `gorm:"primaryKey"`
+	Members []constraintMember `gorm:"many2many:constraint_team_members"`
+}
+
+type constraintMember struct {
+	ID uint64 `gorm:"primaryKey"`
+}
+
+func TestDropConstraintTargetsRelationshipTable(t *testing.T) {
+	cases := []struct {
+		name      string
+		model     interface{}
+		relation  string
+		wantTable string
+	}{
+		{name: "has-many", model: &constraintParent{}, relation: "Children", wantTable: "constraint_children"},
+		{name: "many-to-many", model: &constraintTeam{}, relation: "Members", wantTable: "constraint_team_members"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &scriptedPool{answers: []scriptedAnswer{{match: "ALTER TABLE"}}}
+			migrator := scriptedMigrator(t, pool, kdriver.ModePG)
+			stmt := &gorm.Statement{DB: migrator.DB}
+			if err := stmt.Parse(tc.model); err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			rel := stmt.Schema.Relationships.Relations[tc.relation]
+			if rel == nil {
+				t.Fatalf("relationship %s not found", tc.relation)
+			}
+			constraint := rel.ParseConstraint()
+			if constraint == nil {
+				t.Fatalf("relationship %s has no constraint", tc.relation)
+			}
+			if err := migrator.DropConstraint(tc.model, constraint.Name); err != nil {
+				t.Fatalf("DropConstraint: %v", err)
+			}
+			want := `ALTER TABLE "` + tc.wantTable + `" DROP CONSTRAINT "` + constraint.Name + `"`
+			if queries := strings.Join(pool.executed(), "\n"); !strings.Contains(queries, want) {
+				t.Fatalf("DROP CONSTRAINT SQL = %q, want it to contain %q", queries, want)
+			}
+		})
 	}
 }
 
