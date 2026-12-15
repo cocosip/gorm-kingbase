@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	kdriver "github.com/cocosip/go-kingbase"
 	"gorm.io/gorm"
@@ -227,8 +228,12 @@ func (d *Dialector) QuoteTo(writer clause.Writer, str string) {
 }
 
 func writeIdentifier(writer clause.Writer, part string) {
-	if part == "" || part == "*" || isQuotedIdentifier(part) {
+	if part == "" || part == "*" {
 		_, _ = writer.WriteString(part)
+		return
+	}
+	if isQuotedIdentifier(part) {
+		_, _ = writer.WriteString(truncateQuotedIdentifier(part))
 		return
 	}
 	part = truncateIdentifier(part)
@@ -247,7 +252,28 @@ func truncateIdentifier(name string) string {
 	if len(name) <= maxIdentifierBytes {
 		return name
 	}
-	return name[:maxIdentifierBytes]
+	// The server limit is bytes, not characters: cut at or before the limit
+	// without splitting a UTF-8 sequence.
+	cut := maxIdentifierBytes
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut]
+}
+
+// truncateQuotedIdentifier applies the same byte limit to a pre-quoted segment
+// while keeping its quote style and escaping intact.
+func truncateQuotedIdentifier(part string) string {
+	open := part[0]
+	closer := open
+	if open == '[' {
+		closer = ']'
+	}
+	doubled := string([]byte{closer, closer})
+	inner := part[1 : len(part)-1]
+	value := strings.ReplaceAll(inner, doubled, string(closer))
+	value = truncateIdentifier(value)
+	return string(open) + strings.ReplaceAll(value, string(closer), doubled) + string(closer)
 }
 
 // isQuotedIdentifier reports whether the segment is already quoted in a form the

@@ -530,6 +530,10 @@ func runErrorTranslation(db *gorm.DB) error {
 	if !errors.Is(err, gorm.ErrDuplicatedKey) {
 		return fmt.Errorf("duplicate insert error = %v, want gorm.ErrDuplicatedKey", err)
 	}
+	err = db.Exec("SELECT no_such_column FROM " + tableName).Error
+	if !errors.Is(err, gorm.ErrInvalidField) {
+		return fmt.Errorf("undefined column error = %v, want gorm.ErrInvalidField", err)
+	}
 	return nil
 }
 

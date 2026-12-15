@@ -34,3 +34,24 @@ func TestSQLServerLockingModes(t *testing.T)     { runLockingModes(t, "KINGBASE_
 func TestSQLServerMigrationConflicts(t *testing.T) {
 	runMigrationConflicts(t, "KINGBASE_SQLSERVER_DSN")
 }
+func TestSQLServerSchemaQualified(t *testing.T) {
+	runSchemaQualified(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerPreparedMigration(t *testing.T) {
+	runPreparedMigration(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerPreparedReprepare(t *testing.T) {
+	runPreparedReprepare(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerSessionReset(t *testing.T) {
+	runSessionReset(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerExtensionBridge(t *testing.T) {
+	runExtensionBridge(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerArrays(t *testing.T) {
+	runArrays(t, "KINGBASE_SQLSERVER_DSN")
+}
+func TestSQLServerDropTableCascade(t *testing.T) {
+	runDropTableCascade(t, "KINGBASE_SQLSERVER_DSN")
+}

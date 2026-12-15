@@ -324,7 +324,7 @@ func TestCharacterLengthsFiltersSentinels(t *testing.T) {
 	}}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
-	lengths, err := migrator.characterLengths("catalog_users")
+	lengths, err := migrator.characterLengths(tableRef{table: "catalog_users"})
 	if err != nil {
 		t.Fatalf("characterLengths: %v", err)
 	}
@@ -354,7 +354,7 @@ func TestColumnCatalogReadsNullabilityAndDefaults(t *testing.T) {
 	}}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
-	nullability, defaults, err := migrator.columnCatalog("catalog_users")
+	nullability, defaults, err := migrator.columnCatalog(tableRef{table: "catalog_users"})
 	if err != nil {
 		t.Fatalf("columnCatalog: %v", err)
 	}
@@ -376,10 +376,10 @@ func TestCatalogQueriesPropagateErrors(t *testing.T) {
 	}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
-	if _, err := migrator.characterLengths("catalog_users"); err == nil {
+	if _, err := migrator.characterLengths(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("characterLengths swallowed the query error")
 	}
-	if _, _, err := migrator.columnCatalog("catalog_users"); err == nil {
+	if _, _, err := migrator.columnCatalog(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("columnCatalog swallowed the query error")
 	}
 }
@@ -758,7 +758,7 @@ func TestCurrentDatabaseReadsCurrentSchema(t *testing.T) {
 
 func TestGetTablesReadsCurrentSchema(t *testing.T) {
 	pool := &scriptedPool{answers: []scriptedAnswer{{
-		match:   "SELECT table_name FROM information_schema.tables",
+		match:   "FROM pg_catalog.pg_class AS c",
 		columns: []scriptedColumn{{name: "table_name", typeName: "name"}},
 		rows:    [][]driver.Value{{"catalog_users"}, {"default_users"}},
 	}}}
@@ -775,7 +775,7 @@ func TestGetTablesReadsCurrentSchema(t *testing.T) {
 
 func TestGetTablesPropagatesError(t *testing.T) {
 	pool := &scriptedPool{answers: []scriptedAnswer{{
-		match: "SELECT table_name FROM information_schema.tables",
+		match: "FROM pg_catalog.pg_class AS c",
 		err:   errors.New("catalog unavailable"),
 	}}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
@@ -799,7 +799,7 @@ func TestHasTableReadsCatalog(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := &scriptedPool{answers: []scriptedAnswer{{
-				match:   "table_type = 'BASE TABLE'",
+				match:   "c.relkind IN ('r', 'p')",
 				columns: []scriptedColumn{{name: "count", typeName: "int8"}},
 				rows:    [][]driver.Value{{tc.count}},
 				err:     tc.err,
@@ -1014,7 +1014,7 @@ func TestGetIndexesPropagatesErrors(t *testing.T) {
 func TestTableTypeReadsCatalog(t *testing.T) {
 	pool := &scriptedPool{answers: []scriptedAnswer{
 		{
-			match: "SELECT table_schema, table_name, table_type",
+			match: "SELECT n.nspname AS table_schema, c.relname AS table_name",
 			columns: []scriptedColumn{
 				{name: "table_schema", typeName: "name"},
 				{name: "table_name", typeName: "name"},
@@ -1044,7 +1044,7 @@ func TestTableTypeReadsCatalog(t *testing.T) {
 
 func TestTableTypePropagatesError(t *testing.T) {
 	pool := &scriptedPool{answers: []scriptedAnswer{{
-		match: "SELECT table_schema, table_name, table_type",
+		match: "SELECT n.nspname AS table_schema, c.relname AS table_name",
 		err:   errors.New("catalog unavailable"),
 	}}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
@@ -1297,10 +1297,10 @@ func TestCatalogQueriesPropagateCommentAndUniqueErrors(t *testing.T) {
 	}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
-	if _, err := migrator.columnComments("catalog_users"); err == nil {
+	if _, err := migrator.columnComments(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("columnComments swallowed the query error")
 	}
-	if _, err := migrator.uniqueColumns("catalog_users"); err == nil {
+	if _, err := migrator.uniqueColumns(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("uniqueColumns swallowed the query error")
 	}
 }
@@ -1320,10 +1320,10 @@ func TestCatalogQueriesPropagateScanErrors(t *testing.T) {
 	}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
-	if _, err := migrator.columnComments("catalog_users"); err == nil {
+	if _, err := migrator.columnComments(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("columnComments swallowed the scan error")
 	}
-	if _, err := migrator.uniqueColumns("catalog_users"); err == nil {
+	if _, err := migrator.uniqueColumns(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("uniqueColumns swallowed the scan error")
 	}
 }
@@ -1596,7 +1596,7 @@ func TestUniqueColumnsPropagatesRowError(t *testing.T) {
 	}}}
 	migrator := scriptedMigrator(t, pool, kdriver.ModePG)
 
-	if _, err := migrator.uniqueColumns("catalog_users"); err == nil {
+	if _, err := migrator.uniqueColumns(tableRef{table: "catalog_users"}); err == nil {
 		t.Fatal("uniqueColumns swallowed the iteration error")
 	}
 }

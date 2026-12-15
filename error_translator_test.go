@@ -27,6 +27,11 @@ func TestTranslate(t *testing.T) {
 		t.Fatalf("check violation translated to %v, want gorm.ErrCheckConstraintViolated", got)
 	}
 
+	undefinedColumn := &kdriver.Error{Code: sqlStateUndefinedColumn, Message: "column does not exist"}
+	if got := dialector.Translate(undefinedColumn); got != gorm.ErrInvalidField {
+		t.Fatalf("undefined column translated to %v, want gorm.ErrInvalidField", got)
+	}
+
 	wrapped := fmt.Errorf("create user: %w", duplicate)
 	if got := dialector.Translate(wrapped); got != gorm.ErrDuplicatedKey {
 		t.Fatalf("wrapped unique violation translated to %v, want gorm.ErrDuplicatedKey", got)

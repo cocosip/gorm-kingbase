@@ -8,13 +8,13 @@ carried here.
 
 | Component | Value |
 | --- | --- |
-| Server | KingbaseES V009R001C010, `server_version` `12.1`, reported mode verified per connection |
-| Modes and ports | `oracle` 54321, `mysql` 54322, `sqlserver` 54323, `pg` 54324 (database `test`) |
-| Driver | `github.com/cocosip/go-kingbase` v0.1.3 (current pin; the run below used v0.1.2) |
+| Server | KingbaseES V009R001C010, `server_version` `12.1`, `172.16.2.101`, four instances, TLS on (matrix run uses `sslmode=require`) |
+| Modes and ports | `oracle` 54321, `mysql` 54322, `pg` 54323, `sqlserver` 54324 (database `appdb`) |
+| Driver | `github.com/cocosip/go-kingbase` v0.2.0 |
 | GORM | `gorm.io/gorm` v1.31.2 |
 | Dialector | `github.com/cocosip/gorm-kingbase` (this module) |
-| Last full acceptance run | 2026-12-03, go-kingbase v0.1.2, 22 integration cases per mode, 0 fail, 0 skip |
-| Re-validation after the v0.1.3 bump | **pending**: the deployment refused the startup handshake (`kingbase: startup: EOF`) on all four ports on 2026-12-09, with both v0.1.2 and v0.1.3, so the failure is environmental, not a driver regression |
+| Last full acceptance run | 2026-12-15, go-kingbase v0.2.0, 29 integration cases per mode, 115 pass, 0 fail, 1 skip (SQL Server `Test*Arrays`: server rejects `[]`) |
+| Re-validation | next run after any driver or server upgrade |
 
 ## Feature × mode
 
@@ -32,6 +32,7 @@ carried here.
 | Savepoints | ✅ | ✅ | ✅ | ✅ | `Test*Savepoint` |
 | AutoMigrate + incremental DDL | ✅ | ✅ | ✅ | ✅ | `Test*AutoMigrateIncremental` (a repeated run must issue no `ALTER TABLE`) |
 | Error translation (`23505`, `23503`) | ✅ | ✅ | ✅ | ✅ | `Test*ErrorTranslation`; the driver reports the same SQLSTATE in every mode |
+| Error translation (`23514` check, `42703` undefined column) | ✅ | ✅ | ✅ | ✅ | `Test*ErrorTranslation`; offline `TestTranslate` pins all mappings |
 | `uint64` integral column, capped at 2^63-1 | ✅ | ✅ | ✅ | ✅ | `Test*Types` writes `math.MaxInt64` and asserts a larger value is rejected |
 | Binary round-trip with non-UTF-8 bytes | ✅ | ✅ | ✅ | ✅ | `Test*Types` writes `0x00 0xff 0xfe` |
 | Associations (foreign key, preload, soft delete) | ✅ | ✅ | ✅ | ✅ | `Test*Associations` with `uint` keys, a `foreignKey` tag, `DeletedAt` and an orphan insert |
@@ -47,15 +48,23 @@ carried here.
 | `WithoutReturning` insert | ✅ | ✅ | ✅ | ✅ | `Test*WithoutReturning`: no statement carries `RETURNING`, and `get_last_insert_id` recovers the key in every mode |
 | Index tags in `CreateTable` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` plus `Test*Associations` (the soft-delete index) |
 | Migrator surface: `GetTables`, `TableType`, views, constraints, column DDL, rename | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` |
-| Column comments (`comment:` tag) on create, add and migrate | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (shaped table); unit tests pin the emitted `COMMENT ON COLUMN` |
-| Single-column `unique` constraint creation and removal on an existing table | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (the shaped table drops the tag and the constraint must go) |
-| Check constraints (`check:` tag) through `HasConstraint`/`CreateConstraint` | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (the shaped table declares `kb_it_name_checker`) |
-| Index tag options: `type:`, `where:`, `comment:`, `option:` | ◐ | ◐ | ◐ | ◐ | `Test*MigratorDDL` (partial index and its comment); unit tests pin the SQL |
-| `WithConn`/`TxConn` inside `PrepareStmt` transactions | ◐ | ◐ | ◐ | ◐ | offline unit tests cover `*gorm.PreparedStmtTX`; the bridge is mode-independent |
+| Column comments (`comment:` tag) on create, add and migrate | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` (shaped table); unit tests pin the emitted `COMMENT ON COLUMN` |
+| Single-column `unique` constraint creation and removal on an existing table | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` (the shaped table drops the tag and the constraint must go) |
+| Check constraints (`check:` tag) through `HasConstraint`/`CreateConstraint` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` (the shaped table declares `kb_it_name_checker`) |
+| Index tag options: `type:`, `where:`, `comment:`, `option:` | ✅ | ✅ | ✅ | ✅ | `Test*MigratorDDL` (partial index and its comment); unit tests pin the SQL |
+| `WithConn`/`TxConn` inside `PrepareStmt` transactions | ✅ | ✅ | ✅ | ✅ | `Test*PrepareStmt`; offline unit tests cover `*gorm.PreparedStmtTX` |
+| Schema-qualified `TableName()` through migrator DDL and catalog queries | ✅ | ✅ | ✅ | ✅ | `Test*SchemaQualified`; offline schema catalog tests pin every query |
+| Prepared-statement cache reset after column DDL | ✅ | ✅ | ✅ | ✅ | `Test*PreparedMigration`; offline `TestMigratorResetsPreparedStatements` |
+| Prepared handle survives `DEALLOCATE ALL` | ✅ | ✅ | ✅ | ✅ | `Test*PreparedReprepare` (go-kingbase v0.2.0) |
+| Session state reset on pool checkout | ✅ | ✅ | ✅ | ✅ | `Test*SessionReset` (go-kingbase v0.2.0) |
+| Extension bridge live: `WithConn`, `TxConn`, COPY text/binary, cursor | ✅ | ✅ | ✅ | ✅ | `Test*ExtensionBridge`; offline unit tests pin the pool shapes |
+| Arrays (`kdriver.Array[T]` + `type:text[]`) | ✅ | ✅ | ✅ | — | `Test*Arrays`; SQL Server mode rejects the `[]` syntax and skips |
+| `DropTable` with a dependent foreign key (`CASCADE`) | ✅ | ✅ | ✅ | ✅ | `Test*DropTableCascade`: parent drops, referencing child table remains |
 
 The `WithConn` extension bridge (COPY, cursors, listeners, `sql.Out`, per-connection metadata) is
 mode-independent: its pool handling is verified offline against real `*sql.DB`/`*sql.Conn`/`*sql.Tx`
-values, and the driver features it exposes are verified by go-kingbase's own acceptance runs.
+values, and `Test*ExtensionBridge` now exercises metadata, COPY text/binary and a cursor against the
+live server in all four modes.
 
 ## Type spellings
 
@@ -169,19 +178,22 @@ everywhere, so no mode needs a clause override.
 Verified in all four modes: `CREATE TABLE`, `ALTER TABLE … ADD <col> <type>` (the generic migrator's form
 without the `COLUMN` keyword; SQL Server mode rejects `ADD COLUMN`), `ALTER TABLE … DROP COLUMN`,
 `ALTER TABLE … ALTER COLUMN <col> TYPE <type>`, `ALTER TABLE … RENAME COLUMN`, `ALTER TABLE … ADD/DROP
-CONSTRAINT`, `CREATE [UNIQUE] INDEX`, `ALTER INDEX … RENAME TO`, `DROP INDEX [IF EXISTS]`, `ALTER TABLE …
-RENAME TO`, and `ALTER TABLE … ALTER COLUMN <col> SET/DROP NOT NULL` or `SET/DROP DEFAULT`.
+CONSTRAINT`, `CREATE [UNIQUE] INDEX`, `ALTER INDEX … RENAME TO`, `DROP INDEX [IF EXISTS]`, `DROP TABLE
+[IF EXISTS] … CASCADE`, `ALTER TABLE … RENAME TO`, and `ALTER TABLE … ALTER COLUMN <col> SET/DROP NOT NULL`
+or `SET/DROP DEFAULT`.
 
-The forms added after the v0.1.2 run are implemented and pinned by offline tests, with live verification
-pending (see the re-validation note above): `COMMENT ON COLUMN`, `COMMENT ON INDEX`, `CREATE [UNIQUE]
-INDEX [CONCURRENTLY] … [USING <method>] (…) [option] [WHERE <predicate>]`, and `CREATE INDEX` followed by
-`COMMENT ON INDEX` for an index comment.
+The forms added after the v0.1.2 run are verified live as of 2026-12-15: `COMMENT ON COLUMN`,
+`COMMENT ON INDEX`, `CREATE [UNIQUE] INDEX [CONCURRENTLY] … [USING <method>] (…) [option]
+[WHERE <predicate>]`, and `CREATE INDEX` followed by `COMMENT ON INDEX` for an index comment.
 
-`information_schema.tables/columns/table_constraints`, `pg_indexes` and the `pg_index`/`pg_attribute`
-joins all resolve in every mode, so the migrator has no per-mode catalog branch. The facts a
+Table existence, listing and type use `pg_catalog.pg_class`/`pg_namespace`: MySQL mode's
+`information_schema.tables` view invokes `sys_freespace` and can fail for a database owner without an
+extra grant. Columns, constraints, indexes and comments use `information_schema.columns`,
+`information_schema.table_constraints`/`key_column_usage`, `pg_indexes`, `pg_index`/`pg_attribute` and
+`pg_description`, all of which resolve for the tested deployment user in every mode. The facts a
 `RowDescription` cannot answer — SQL Server mode's character length, every mode's nullability, and the
 default value — come from `pg_attribute.atttypmod`, `information_schema.columns.is_nullable` and
-`information_schema.columns.column_default` instead.
+`information_schema.columns.column_default`.
 
 ## Known limitations
 
@@ -199,10 +211,9 @@ default value — come from `pg_attribute.atttypmod`, `information_schema.column
   identity columns (`SQLSTATE 22023`). A non-identity `uint64` column keeps the full 20 digits.
 - **No built-in type catalog for arrays or named types.** An array column needs an explicit `type:` tag;
   AutoMigrate never creates arrays, named types or extensions.
-- **Catalog lookups are scoped to `current_schema()`.** A `TableName()` that returns
-  `schema.table` is not honored by the migrator: `HasTable`, `ColumnTypes`, the index queries and
-  `TableType` all resolve the bare table name in the current schema. Use one schema per `*gorm.DB`
-  (`search_path`) for now.
+- **A literal dot inside a single identifier is not supported.** A `TableName()` that returns
+  `schema.table` is treated as schema plus table and is honored by the migrator; a name that contains a
+  dot as part of the identifier itself would be split as a qualifier.
 - **Index introspection is limited to what `gorm.Index` can express**: name, uniqueness, primary-key flag
   and column names. The access method, partial predicate, sort order and index comment are not exposed
   (the interface has no comment field); the comment is still created.

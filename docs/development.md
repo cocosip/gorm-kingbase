@@ -3,7 +3,8 @@
 This document defines the development tasks derived from [design.md](design.md). The **Status** column
 tracks progress directly; this file is the single source of truth for "what is done".
 
-**Current progress: 38 / 38 completed, 0 in progress, 0 not started, 0 blocked. All tasks are done.**
+**Current progress: 38 / 38 M-phase tasks completed. Post-M3 hardening G60–G74 is implemented and
+live-verified on 2026-12-15 against the TLS-enabled KingbaseES deployment (go-kingbase v0.2.0).**
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
@@ -189,12 +190,19 @@ Live acceptance changed four planned decisions, each because the server contradi
 | AutoMigrate | ✅ | ✅ | ✅ | ✅ | G18, G36, G37, G52 |
 | Error translation | ✅ | ✅ | ✅ | ✅ | G19 |
 | Extension bridge (COPY/cursor/listener) | ✅ | ✅ | ✅ | ✅ | G56 |
-| Column comments (`comment:`) | ◐ | ◐ | ◐ | ◐ | G60 |
-| Unique constraint diffing (`unique:`) | ◐ | ◐ | ◐ | ◐ | G61 |
-| Check constraints (`check:`) | ◐ | ◐ | ◐ | ◐ | G62 |
-| Index tag options (`type:`, `where:`, `comment:`, `option:`) | ◐ | ◐ | ◐ | ◐ | G63 |
-| `TxConn` + `PrepareStmt` transaction bridge | ◐ | ◐ | ◐ | ◐ | G64 |
-| Error translation `23514` | ◐ | ◐ | ◐ | ◐ | G65 |
+| Column comments (`comment:`) | ✅ | ✅ | ✅ | ✅ | G60 |
+| Unique constraint diffing (`unique:`) | ✅ | ✅ | ✅ | ✅ | G61 |
+| Check constraints (`check:`) | ✅ | ✅ | ✅ | ✅ | G62 |
+| Index tag options (`type:`, `where:`, `comment:`, `option:`) | ✅ | ✅ | ✅ | ✅ | G63 |
+| `TxConn` + `PrepareStmt` transaction bridge | ✅ | ✅ | ✅ | ✅ | G64 |
+| Error translation `23514` | ✅ | ✅ | ✅ | ✅ | G65 |
+| Error translation `42703` | ✅ | ✅ | ✅ | ✅ | G70 |
+| Schema-qualified `TableName()` (migrator + catalog) | ✅ | ✅ | ✅ | ✅ | G67 |
+| Prepared-statement cache reset after column DDL | ✅ | ✅ | ✅ | ✅ | G68 |
+| Identifier truncation: pre-quoted, UTF-8, catalog | ✅ | ✅ | ✅ | ✅ | G69 (offline) |
+| `SkipInitializeWithVersion` metadata handling | ✅ | ✅ | ✅ | ✅ | G71 (offline) |
+| DropTable with a dependent foreign key (`CASCADE`) | ✅ | ✅ | ✅ | ✅ | G74 |
+| v0.2.0 behavior tests: prepared re-prepare, session reset, extension bridge, arrays | ✅ | ✅ | ✅ | — | G73 (arrays skipped in SQL Server) |
 
 The extension bridge is mode-independent: its pool handling is verified offline with a real `*sql.DB`,
 `*sql.Conn` and `*sql.Tx` from a fake driver, and the driver features it exposes are verified by
@@ -239,17 +247,31 @@ and the pass/fail/skip counts in the task row when completing an integration tas
 
 | ID | Task | Scope | Acceptance | Status |
 | --- | --- | --- | --- | --- |
-| G60 | Column comments | `ColumnTypes` reads `pg_description`; `CreateTable`/`AddColumn` emit `COMMENT ON COLUMN`; `MigrateColumn` applies a changed comment without re-running the type change; a comment is set, never cleared | Offline SQL and catalog tests pass; `Test*MigratorDDL` asserts the comment after create and after an update, and that a repeated `AutoMigrate` issues no `COMMENT`/`ALTER` | ✅ implemented, ◐ live |
-| G61 | Unique constraint diffing | `ColumnTypes` reports the GORM-named single-column unique constraint from `information_schema.table_constraints`/`key_column_usage`; `MigrateColumnUnique` creates and drops it; a hand-named constraint is left alone | Offline tests for the reported value and the emitted `ADD/DROP CONSTRAINT`; `Test*MigratorDDL` drops the tag and asserts the constraint is gone | ✅ implemented, ◐ live |
-| G62 | Check constraints | Reuse GORM's `HasConstraint`/`CreateConstraint` path (`ALTER TABLE … ADD CONSTRAINT … CHECK`); add a `check:` tag to the shaped live model | Offline `HasConstraint` compatibility is unchanged; `Test*MigratorDDL` asserts the constraint exists after `CreateTable` | ✅ implemented, ◐ live |
-| G63 | Index tag options | Override `CreateIndex`: `CREATE [UNIQUE] INDEX [CONCURRENTLY] … [USING <method>] (…) [option] [WHERE <predicate>]`, then `COMMENT ON INDEX` | Offline SQL snapshots for every option; `Test*MigratorDDL` asserts the partial predicate and the index comment through the catalog | ✅ implemented, ◐ live |
-| G64 | Transaction bridge | `WithConn` rejects `*gorm.PreparedStmtTX` with `ErrTransactionConnection`; new `TxConn` unwraps it and returns the `*sql.Tx`; COPY IN/cursor examples use it | Offline tests for both pool shapes; examples compile | ✅ implemented, ◐ live |
-| G65 | Error translation `23514` | Map check violations to `gorm.ErrCheckConstraintViolated` | Unit test for the mapped, unmatched and uncertain cases | ✅ implemented, ◐ live |
+| G60 | Column comments | `ColumnTypes` reads `pg_description`; `CreateTable`/`AddColumn` emit `COMMENT ON COLUMN`; `MigrateColumn` applies a changed comment without re-running the type change; a comment is set, never cleared | Offline SQL and catalog tests pass; `Test*MigratorDDL` asserts the comment after create and after an update, and that a repeated `AutoMigrate` issues no `COMMENT`/`ALTER` | ✅ implemented, live |
+| G61 | Unique constraint diffing | `ColumnTypes` reports the GORM-named single-column unique constraint from `information_schema.table_constraints`/`key_column_usage`; `MigrateColumnUnique` creates and drops it; a hand-named constraint is left alone | Offline tests for the reported value and the emitted `ADD/DROP CONSTRAINT`; `Test*MigratorDDL` drops the tag and asserts the constraint is gone | ✅ implemented, live |
+| G62 | Check constraints | Reuse GORM's `HasConstraint`/`CreateConstraint` path (`ALTER TABLE … ADD CONSTRAINT … CHECK`); add a `check:` tag to the shaped live model | Offline `HasConstraint` compatibility is unchanged; `Test*MigratorDDL` asserts the constraint exists after `CreateTable` | ✅ implemented, live |
+| G63 | Index tag options | Override `CreateIndex`: `CREATE [UNIQUE] INDEX [CONCURRENTLY] … [USING <method>] (…) [option] [WHERE <predicate>]`, then `COMMENT ON INDEX` | Offline SQL snapshots for every option; `Test*MigratorDDL` asserts the partial predicate and the index comment through the catalog | ✅ implemented, live |
+| G64 | Transaction bridge | `WithConn` rejects `*gorm.PreparedStmtTX` with `ErrTransactionConnection`; new `TxConn` unwraps it and returns the `*sql.Tx`; COPY IN/cursor examples use it | Offline tests for both pool shapes; examples compile; `Test*PrepareStmt` exercises the rejection and unwrap live | ✅ implemented, live |
+| G65 | Error translation `23514` | Map check violations to `gorm.ErrCheckConstraintViolated` | Unit test for the mapped, unmatched and uncertain cases; live check violation in `Test*ErrorTranslation` | ✅ implemented, live |
 | G66 | Catalog observability | A failed catalog query in `ColumnTypes` is logged through GORM's logger and the answers that arrived are kept | Unit test with a recording logger asserts every warning | ✅ implemented |
 
-The re-validation of the v0.1.3 pin is the open item: on 2026-12-09 the recorded deployment refused the
-startup handshake on all four ports (`kingbase: startup: EOF`) with both v0.1.2 and v0.1.3, so it was an
-environment failure. G60–G65 stay `◐` until one full live run passes; the assertions that would verify
-them are already part of `Test*MigratorDDL`.
+The v0.2.0 re-validation ran on 2026-12-15 against the TLS-enabled KingbaseES V009R001C010 deployment
+(`172.16.2.101`, `server_version` 12.1, `sslmode=require`): 115 tests passed, 0 failed, 1 skipped
+(`TestSQLServerArrays`; SQL Server mode rejects `[]` by design). G60–G65 are therefore live-verified.
 
+---
 
+## 9. Post-M3 upgrade (2026-12-15: go-kingbase v0.2.0, Go 1.26.0 baseline)
+
+| ID | Task | Scope | Acceptance | Status |
+| --- | --- | --- | --- | --- |
+| G67 | Schema-qualified tables | Split `schema.table` / GORM's `TableExpr` into schema and bare table; bind the schema in every catalog query (`HasTable`, `HasColumn`, `HasConstraint`, `ColumnTypes`, comments, unique constraints, lengths, defaults, nullability, indexes, `TableType`); qualify DDL (`CreateIndex` comment, `DropIndex`, `RenameIndex`, `DropConstraint`) and use the full table spelling for GORM constraint names | Offline `migrator_schema_test.go` pins every query and DDL; `Test*SchemaQualified` exercises AutoMigrate, catalog lookups, CRUD and a stable repeated AutoMigrate live | ✅ implemented, live |
+| G68 | Prepared-statement cache reset | Reset `*gorm.PreparedStmtDB` after `CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn` and `RenameColumn` | Offline `TestMigratorResetsPreparedStatements`; `Test*PreparedMigration` adds a column after warming the cache and re-queries/inserts | ✅ implemented, live |
+| G69 | Identifier truncation edges | Truncate pre-quoted segments while preserving quote style/escaping; cut at a UTF-8 boundary; truncate table names in `GetIndexes`, `columnNamesByAttnum` and `TableType` | Offline `TestQuoteTo` cases and `TestCatalogLookupsTruncateLongTableNames` | ✅ implemented |
+| G70 | Error translation `42703` | Map undefined column to `gorm.ErrInvalidField` | Offline `TestTranslate`; live assertion in `Test*ErrorTranslation` (also `23514` check violation) | ✅ implemented, live |
+| G71 | `SkipInitializeWithVersion` | Keep mode resolution from connection metadata; skip version recording when the flag is set | Offline `TestServerInfoFromMetadataHonoursSkipVersion` | ✅ implemented |
+| G72 | Dependency and toolchain | Pin go-kingbase v0.2.0; keep `go 1.26.0`; CI/CodeQL/Release use Go 1.26.0 | `go build`, `go vet`, `go test`, `go test -race`, integration compile, `gofmt`, `go mod tidy` under Go 1.26.0 | ✅ implemented |
+| G73 | v0.2.0 behavior and bridge tests | Live suite cases for prepared re-prepare after `DEALLOCATE ALL`, session reset on checkout, `ErrTransactionRolledBack` on commit of an aborted transaction, extension bridge (metadata, COPY text/binary, cursor), arrays; suite now has 29 cases per mode | Live 2026-12-15 (TLS): 115 pass, 0 fail, 1 skip (`Test*Arrays` in SQL Server mode, server rejects `[]`) | ✅ implemented, live |
+| G74 | `DropTable` CASCADE | Match GORM's PostgreSQL driver: `DROP TABLE IF EXISTS <table> CASCADE`; a parent referenced by a foreign key drops and the referencing child table remains | Offline `TestDropTableUsesCascadeAndQualifiedTable`; all four modes live-verified by `Test*DropTableCascade`; without CASCADE the server rejects with `SQLSTATE 2BP01` | ✅ implemented, live |
+
+Dependency note: the v0.2.0 upgrade changed behavior only; its exported API is unchanged from v0.1.3.

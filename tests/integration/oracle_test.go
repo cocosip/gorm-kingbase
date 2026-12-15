@@ -28,3 +28,10 @@ func TestOracleNamingAndOptions(t *testing.T)     { runNamingAndOptions(t, "KING
 func TestOracleQuerySurface(t *testing.T)         { runQuerySurface(t, "KINGBASE_ORACLE_DSN") }
 func TestOracleLockingModes(t *testing.T)         { runLockingModes(t, "KINGBASE_ORACLE_DSN") }
 func TestOracleMigrationConflicts(t *testing.T)   { runMigrationConflicts(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleSchemaQualified(t *testing.T)      { runSchemaQualified(t, "KINGBASE_ORACLE_DSN") }
+func TestOraclePreparedMigration(t *testing.T)    { runPreparedMigration(t, "KINGBASE_ORACLE_DSN") }
+func TestOraclePreparedReprepare(t *testing.T)    { runPreparedReprepare(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleSessionReset(t *testing.T)         { runSessionReset(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleExtensionBridge(t *testing.T)      { runExtensionBridge(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleArrays(t *testing.T)               { runArrays(t, "KINGBASE_ORACLE_DSN") }
+func TestOracleDropTableCascade(t *testing.T)     { runDropTableCascade(t, "KINGBASE_ORACLE_DSN") }

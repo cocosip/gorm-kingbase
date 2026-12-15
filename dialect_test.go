@@ -32,6 +32,13 @@ func TestQuoteTo(t *testing.T) {
 		{`"broken"name"`, `"""broken""name"""`},
 		// The server keeps 63 bytes, so the dialect writes the same truncated name.
 		{strings.Repeat("a", 70), `"` + strings.Repeat("a", 63) + `"`},
+		// A pre-quoted segment keeps its quote style but is truncated to the same
+		// byte limit.
+		{`"` + strings.Repeat("b", 70) + `"`, `"` + strings.Repeat("b", 63) + `"`},
+		{"`" + strings.Repeat("c", 70) + "`", "`" + strings.Repeat("c", 63) + "`"},
+		{"[" + strings.Repeat("d", 70) + "]", "[" + strings.Repeat("d", 63) + "]"},
+		// Truncation keeps UTF-8 intact: 21 three-byte runes fit in 63 bytes.
+		{strings.Repeat("中", 30), `"` + strings.Repeat("中", 21) + `"`},
 	}
 
 	for _, tc := range cases {

@@ -22,19 +22,15 @@ server's `database_mode`: a conflict fails the connection instead of running SQL
 ## Status
 
 All four compatibility modes are **verified against a live KingbaseES deployment** (V009R001C010,
-`server_version` 12.1, go-kingbase v0.1.2, 2026-12-03): 88 integration tests pass (the same twenty-two
-cases in each mode, zero skips) — CRUD, generated keys single and batch, upsert, pagination, two-session
-locking with `NOWAIT`/`SKIP LOCKED`, savepoints and transactions, incremental migrations, index DDL,
-every association kind, the migrator surface, prepared statements, the query surface, type boundaries and
-error translation. The accepted and rejected SQL forms, and the cause of every known limitation, are
-recorded in
-[docs/compatibility.md](docs/compatibility.md).
-
-The module now pins go-kingbase v0.1.3. The column-comment, unique-constraint, check-constraint and
-partial-index cases were added to the live suite afterwards and are marked `◐` (implemented, live
-verification pending) in the matrix: the recorded deployment refused the startup handshake
-(`startup: EOF`) on all four ports on 2026-12-09 with both v0.1.2 and v0.1.3, so the re-validation is
-environmental work, not a code change.
+`server_version` 12.1, go-kingbase v0.2.0, 2026-12-15, TLS with `sslmode=require`): **115 integration
+tests pass, 0 fail, 1 skip** across 29 cases per mode — CRUD, generated keys single and batch, upsert,
+pagination, two-session locking with `NOWAIT`/`SKIP LOCKED`, savepoints and transactions, incremental
+migrations, index DDL, every association kind, the migrator surface, prepared statements, the query
+surface, type boundaries, error translation, schema-qualified tables, prepared-statement migration and
+re-prepare, session reset, the extension bridge, arrays (skipped only in SQL Server mode because that
+mode rejects the `[]` syntax), `DropTable` with a dependent foreign key (`CASCADE`) and the
+column-comment, unique-constraint, check-constraint and partial-index forms. The accepted and rejected SQL forms, and the cause of every known limitation, are
+recorded in [docs/compatibility.md](docs/compatibility.md).
 
 ## Quick start
 
@@ -91,21 +87,27 @@ documents). An external `Conn` requires a concrete `Mode`.
 - **Constraints**: a single-column `unique` tag is created, and removed again when the tag goes away,
   through `MigrateColumnUnique`; `check:` tags use GORM's `ALTER TABLE … ADD CONSTRAINT … CHECK` path.
   Only constraints named by GORM's naming strategy are dropped, so a hand-named constraint is safe.
+  Constraint names for a schema-qualified model use the full `schema.table` spelling GORM's naming
+  strategy produces.
 - **String sizing** follows the tag first, then `DefaultStringSize`, then the mode's long-text type
   (`text` / `CLOB` / `longtext` / `nvarchar(max)`); there is no universal 191 limit.
 - **Identifiers** are always double quoted and never uppercased, so Oracle mode's case folding cannot
-  rename a column; a caller-supplied `NamingStrategy` is left untouched (the default truncates to 63
-  bytes, the PG-wire limit).
+  rename a column; a caller-supplied `NamingStrategy` is left untouched. Every quoted segment, including
+  a pre-quoted or multi-byte name, is truncated to the server's 63-byte limit without splitting a UTF-8
+  character, and catalog lookups use the same truncated name. A schema-qualified `TableName()`
+  (`schema.table`) is honored by the migrator and its catalog queries.
+- **Prepared statements**: when `PrepareStmt: true`, GORM's statement cache is reset after column DDL
+  (`CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn`, `RenameColumn`), so a cached statement never
+  describes the old table shape.
 - **`WithoutReturning`** is only for proxies that reject `RETURNING`; key population then depends on the
   driver's opt-in `get_last_insert_id`, which recovers a key on the same connection in every mode but
   cannot populate batch inserts.
 - **Arrays** need the driver's own value type and an explicit SQL type:
   `Tags kdriver.Array[string] \`gorm:"type:text[]"\``. A plain `[]string` is encoded as a record and
   rejected, and SQL Server mode rejects the `[]` syntax itself.
-- **Identifiers** are truncated to the server's 63 bytes both when quoted and when looked up in the
-  catalog, so a longer table name still answers `HasTable`, `GetTables` and the migrator's DDL.
-- **Errors**: `TranslateError: true` maps SQLSTATE `23505` to `gorm.ErrDuplicatedKey` and `23503` to
-  `gorm.ErrForeignKeyViolated`; an uncertain execution is never rewritten into a retryable error.
+- **Errors**: `TranslateError: true` maps SQLSTATE `23505` to `gorm.ErrDuplicatedKey`, `23503` to
+  `gorm.ErrForeignKeyViolated`, `23514` to `gorm.ErrCheckConstraintViolated` and `42703` to
+  `gorm.ErrInvalidField`; an uncertain execution is never rewritten into a retryable error.
 
 ## Driver extensions
 
@@ -128,16 +130,18 @@ meta, err := kingbase.WithConn(db, func(_ context.Context, conn *sql.Conn) (kdri
   and returns it. Inside a transaction (including a `PrepareStmt` transaction) it fails with
   `ErrTransactionConnection`: the owner uses `TxConn(tx)`, which returns the current `*sql.Tx`, because a
   second connection would escape the transaction.
-- `COPY … FROM STDIN` runs on the transaction's `*sql.Tx` through `kdriver.CopyIn` (`Tx.Prepare`, one
-  `Exec` per row, then a zero-argument `Exec` to finish). `COPY … TO STDOUT` is read with
-  `conn.QueryContext`.
-- A cursor belongs to its transaction: `kdriver.NewCursor(sqlTx, name)`, then `Fetch`/`FetchAll`/`Close`.
-  A listener owns its own connection: `kdriver.NewListener(ctx, cfg, channels...)`, never the GORM pool.
+- `COPY … FROM STDIN` runs on the transaction's `*sql.Tx` through `kdriver.CopyIn` (or
+  `CopyInBinary`/`CopyInRaw`/`CopyInRawBinary` for binary or raw streams), with one `Exec` per row and a
+  zero-argument `Exec` to finish. `COPY … TO STDOUT` is read with `conn.QueryContext`.
+- A cursor belongs to its transaction: open it with `DECLARE <name> CURSOR FOR ...` on the transaction's
+  `*sql.Tx`, then `kdriver.NewCursor(sqlTx, name)` and `Fetch`/`FetchAll`/`Close`. A listener owns its
+  own connection: `kdriver.NewListener(ctx, cfg, channels...)`, never the GORM pool.
 - `sql.Out` routine parameters need no helper: `db.Raw("CALL p(?, ?)", in, sql.Out{Dest: &out})`.
 - Handles must not outlive the call or transaction that owns them.
 
-Compile-checked examples for all four live in [example_test.go](example_test.go); [docs/design.md](docs/design.md)
-§11 states the contract.
+Compile-checked examples live in [example_test.go](example_test.go); the integration suite exercises the
+bridge against a live server (`Test*ExtensionBridge`); and
+[docs/design.md](docs/design.md) §11 states the contract.
 
 ## Documentation
 

@@ -125,6 +125,31 @@ func TestReadServerInfoSkipsVersionQuery(t *testing.T) {
 	}
 }
 
+func TestServerInfoFromMetadataHonoursSkipVersion(t *testing.T) {
+	md := kdriver.ServerMetadata{
+		Mode:          kdriver.ModeOracle,
+		ModeVerified:  true,
+		ServerVersion: "12.1",
+		Release:       "KingbaseES V009R001C010",
+	}
+
+	info := serverInfoFromMetadata(md, false)
+	if info.mode != kdriver.ModeOracle || !info.modeVerified {
+		t.Fatalf("mode = %s/%v, want oracle/true", info.mode, info.modeVerified)
+	}
+	if info.version.raw != "12.1" || info.version.release != "KingbaseES V009R001C010" {
+		t.Fatalf("version = %+v, want the metadata version", info.version)
+	}
+
+	skipped := serverInfoFromMetadata(md, true)
+	if skipped.mode != kdriver.ModeOracle || !skipped.modeVerified {
+		t.Fatalf("skipped mode = %s/%v, want oracle/true", skipped.mode, skipped.modeVerified)
+	}
+	if skipped.version.raw != "" || skipped.version.release != "" {
+		t.Fatalf("skipped version = %+v, want none", skipped.version)
+	}
+}
+
 func TestReadServerInfoQueriesVersion(t *testing.T) {
 	const report = "KingbaseES V009R001C010 on x86_64"
 	pool := &scriptedPool{answers: []scriptedAnswer{{

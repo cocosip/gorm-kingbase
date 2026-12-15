@@ -93,6 +93,10 @@ func ExampleWithConn_cursor() {
 			return err
 		}
 		ctx := context.Background()
+		if _, err := sqlTx.ExecContext(ctx,
+			`DECLARE users_cursor CURSOR FOR SELECT id FROM users`); err != nil {
+			return err
+		}
 		cursor, err := kdriver.NewCursor(sqlTx, "users_cursor")
 		if err != nil {
 			return err

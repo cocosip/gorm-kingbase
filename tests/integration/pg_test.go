@@ -26,3 +26,10 @@ func TestPgNamingAndOptions(t *testing.T)       { runNamingAndOptions(t, "KINGBA
 func TestPgQuerySurface(t *testing.T)           { runQuerySurface(t, "KINGBASE_PG_DSN") }
 func TestPgLockingModes(t *testing.T)           { runLockingModes(t, "KINGBASE_PG_DSN") }
 func TestPgMigrationConflicts(t *testing.T)     { runMigrationConflicts(t, "KINGBASE_PG_DSN") }
+func TestPgSchemaQualified(t *testing.T)        { runSchemaQualified(t, "KINGBASE_PG_DSN") }
+func TestPgPreparedMigration(t *testing.T)      { runPreparedMigration(t, "KINGBASE_PG_DSN") }
+func TestPgPreparedReprepare(t *testing.T)      { runPreparedReprepare(t, "KINGBASE_PG_DSN") }
+func TestPgSessionReset(t *testing.T)           { runSessionReset(t, "KINGBASE_PG_DSN") }
+func TestPgExtensionBridge(t *testing.T)        { runExtensionBridge(t, "KINGBASE_PG_DSN") }
+func TestPgArrays(t *testing.T)                 { runArrays(t, "KINGBASE_PG_DSN") }
+func TestPgDropTableCascade(t *testing.T)       { runDropTableCascade(t, "KINGBASE_PG_DSN") }

@@ -8,6 +8,7 @@ package integration
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -355,7 +356,32 @@ func runErrorTranslation(t *testing.T, env string) {
 	if !errors.Is(err, gorm.ErrDuplicatedKey) {
 		t.Fatalf("duplicate insert error = %v, want gorm.ErrDuplicatedKey", err)
 	}
+
+	err = db.Exec("SELECT no_such_column FROM " + testTable).Error
+	if !errors.Is(err, gorm.ErrInvalidField) {
+		t.Fatalf("undefined column error = %v, want gorm.ErrInvalidField", err)
+	}
+
+	dropCheck := func() { _ = db.Migrator().DropTable(checkTableName) }
+	dropCheck()
+	t.Cleanup(dropCheck)
+	if err := db.AutoMigrate(&kbCheckRow{}); err != nil {
+		t.Fatalf("AutoMigrate check table: %v", err)
+	}
+	if err := db.Create(&kbCheckRow{Name: "invalid", Age: -1}).Error; !errors.Is(err, gorm.ErrCheckConstraintViolated) {
+		t.Fatalf("check violation error = %v, want gorm.ErrCheckConstraintViolated", err)
+	}
 }
+
+const checkTableName = "kb_it_error_check"
+
+type kbCheckRow struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:20"`
+	Age  int    `gorm:"check:kb_it_error_check_name,age >= 0"`
+}
+
+func (kbCheckRow) TableName() string { return checkTableName }
 
 func runTypes(t *testing.T, env string) {
 	t.Helper()
@@ -736,7 +762,7 @@ type kbDDLShaped struct {
 	ID    uint64 `gorm:"primaryKey"`
 	Name  string `gorm:"size:50;comment:display name;check:kb_it_name_checker,name <> ''"`
 	Email string `gorm:"size:80;unique;comment:contact address"`
-	Tag   string `gorm:"size:20;index:kb_it_ddl_partial,where:tag <> '';comment:index comment"`
+	Tag   string `gorm:"size:20;index:kb_it_ddl_partial,where:tag <> '',comment:index comment"`
 }
 
 func (kbDDLShaped) TableName() string { return ddlShapedTable }
@@ -747,7 +773,7 @@ type kbDDLShapedUpdated struct {
 	ID    uint64 `gorm:"primaryKey"`
 	Name  string `gorm:"size:50;comment:renamed display name;check:kb_it_name_checker,name <> ''"`
 	Email string `gorm:"size:80;comment:contact address"`
-	Tag   string `gorm:"size:20;index:kb_it_ddl_partial,where:tag <> '';comment:index comment"`
+	Tag   string `gorm:"size:20;index:kb_it_ddl_partial,where:tag <> '',comment:index comment"`
 }
 
 func (kbDDLShapedUpdated) TableName() string { return ddlShapedTable }
@@ -928,7 +954,7 @@ func assertColumnComment(t *testing.T, db *gorm.DB, table, column, want string) 
 
 func indexPredicate(t *testing.T, db *gorm.DB, index string) string {
 	t.Helper()
-	var predicate string
+	var predicate sql.NullString
 	if err := db.Raw(`
 SELECT COALESCE(pg_get_expr(ix.indpred, ix.indrelid), '')
 FROM pg_index AS ix
@@ -936,20 +962,20 @@ JOIN pg_class AS i ON i.oid = ix.indexrelid
 WHERE i.relname = ?`, index).Scan(&predicate).Error; err != nil {
 		t.Fatalf("read index predicate: %v", err)
 	}
-	return predicate
+	return predicate.String
 }
 
 func assertIndexComment(t *testing.T, db *gorm.DB, index, want string) {
 	t.Helper()
-	var comment string
+	var comment sql.NullString
 	if err := db.Raw(`
 SELECT COALESCE(obj_description(c.oid, 'pg_class'), '')
 FROM pg_class AS c
 WHERE c.relname = ?`, index).Scan(&comment).Error; err != nil {
 		t.Fatalf("read index comment: %v", err)
 	}
-	if comment != want {
-		t.Fatalf("index %s comment = %q, want %q", index, comment, want)
+	if comment.String != want {
+		t.Fatalf("index %s comment = %q, want %q", index, comment.String, want)
 	}
 }
 
@@ -1123,6 +1149,29 @@ func runTransaction(t *testing.T, env string) {
 	if got := countRows(t, db, transactionTable, "name = ?", "panic"); got != 0 {
 		t.Fatalf("panic rows = %d, want 0", got)
 	}
+
+	if modeOf(db) != kdriver.ModeSQLServer {
+		// A failed statement aborts the transaction; COMMIT must report the
+		// server's ROLLBACK completion instead of pretending the work is durable.
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatalf("Begin for the aborted transaction: %v", tx.Error)
+		}
+		if err := tx.Create(&kbTransaction{ID: 9001, Name: "aborted-first"}).Error; err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("first insert: %v", err)
+		}
+		if err := tx.Create(&kbTransaction{ID: 9001, Name: "aborted-second"}).Error; err == nil {
+			_ = tx.Rollback()
+			t.Fatal("duplicate primary key was accepted in the transaction")
+		}
+		if err := tx.Commit().Error; !errors.Is(err, kdriver.ErrTransactionRolledBack) {
+			t.Fatalf("Commit after the failed statement = %T %v, want ErrTransactionRolledBack", err, err)
+		}
+		if got := countRows(t, db, transactionTable, "name = ?", "aborted-first"); got != 0 {
+			t.Fatalf("aborted transaction rows = %d, want 0", got)
+		}
+	}
 }
 
 const preparedTable = "kb_it_prepared"
@@ -1173,6 +1222,24 @@ func runPrepareStmt(t *testing.T, env string) {
 	}
 	if got := countRows(t, db, preparedTable, "1 = 1"); got != 0 {
 		t.Fatalf("rows after delete = %d, want 0", got)
+	}
+
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if _, err := kingbase.WithConn(tx, func(context.Context, *sql.Conn) (struct{}, error) {
+			return struct{}{}, nil
+		}); !errors.Is(err, kingbase.ErrTransactionConnection) {
+			return fmt.Errorf("WithConn inside a PrepareStmt transaction = %v, want ErrTransactionConnection", err)
+		}
+		sqlTx, err := kingbase.TxConn(tx)
+		if err != nil {
+			return err
+		}
+		if sqlTx == nil {
+			return errors.New("TxConn returned a nil *sql.Tx")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("PrepareStmt transaction bridge: %v", err)
 	}
 }
 
@@ -1876,5 +1943,473 @@ func runMigrationConflicts(t *testing.T, env string) {
 	}
 	if err := db.Migrator().RenameTable(conflictTable+"_renamed", conflictTable); err == nil {
 		t.Fatal("RenameTable overwrote an existing table")
+	}
+}
+
+// runDropTableCascade proves DropTable matches GORM's PostgreSQL driver: a
+// referenced parent table is dropped with CASCADE and the referencing child
+// table remains.
+func runDropTableCascade(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+	const parent = "kb_it_cascade_parent"
+	const child = "kb_it_cascade_child"
+	quotedParent := kdriver.QuoteIdentifier(parent)
+	quotedChild := kdriver.QuoteIdentifier(child)
+	cleanup := func() {
+		_ = db.Exec("DROP TABLE IF EXISTS " + quotedChild).Error
+		_ = db.Exec("DROP TABLE IF EXISTS " + quotedParent + " CASCADE").Error
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	if err := db.Exec("CREATE TABLE " + quotedParent + " (id bigint PRIMARY KEY)").Error; err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	if err := db.Exec("CREATE TABLE " + quotedChild +
+		" (id bigint PRIMARY KEY, parent_id bigint REFERENCES " + quotedParent + "(id))").Error; err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+	if err := db.Migrator().DropTable(parent); err != nil {
+		t.Fatalf("DropTable with a dependent foreign key: %v", err)
+	}
+	if db.Migrator().HasTable(parent) {
+		t.Fatal("parent table still exists after DropTable")
+	}
+	if !db.Migrator().HasTable(child) {
+		t.Fatal("DropTable CASCADE also dropped the referencing child table")
+	}
+}
+
+var schemaTestName = "kb_it_schema"
+
+const schemaTestTable = "kb_schema_users"
+
+type kbSchemaUser struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string `gorm:"size:40;index:kb_it_schema_name_idx"`
+	Email string `gorm:"size:80;unique"`
+}
+
+func (kbSchemaUser) TableName() string { return schemaTestName + "." + schemaTestTable }
+
+// runSchemaQualified proves every migrator path addresses the schema named by
+// TableName instead of the current schema.
+func runSchemaQualified(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	schemaTestName = fmt.Sprintf("kb_it_schema_%d", time.Now().UnixNano())
+	schema := schemaTestName
+	quotedSchema := kdriver.QuoteIdentifier(schema)
+	if err := db.Exec("CREATE SCHEMA " + quotedSchema).Error; err != nil {
+		t.Fatalf("CREATE SCHEMA %s: %v", schema, err)
+	}
+	t.Cleanup(func() {
+		if err := db.Migrator().DropTable(&kbSchemaUser{}); err != nil {
+			t.Logf("cleanup: drop schema table: %v", err)
+		}
+		if err := db.Exec("DROP SCHEMA " + quotedSchema).Error; err != nil {
+			t.Logf("cleanup: drop schema: %v", err)
+		}
+	})
+
+	if err := db.AutoMigrate(&kbSchemaUser{}); err != nil {
+		t.Fatalf("AutoMigrate schema-qualified model: %v", err)
+	}
+	if !db.Migrator().HasTable(&kbSchemaUser{}) {
+		t.Fatal("HasTable = false for the schema-qualified model")
+	}
+	if !db.Migrator().HasColumn(&kbSchemaUser{}, "Name") {
+		t.Fatal("HasColumn = false for the schema-qualified model")
+	}
+	if !db.Migrator().HasIndex(&kbSchemaUser{}, "kb_it_schema_name_idx") {
+		t.Fatal("HasIndex = false for the schema-qualified model")
+	}
+	unique := db.NamingStrategy.UniqueName(schema+"."+schemaTestTable, "email")
+	if !db.Migrator().HasConstraint(&kbSchemaUser{}, unique) {
+		t.Fatalf("HasConstraint(%s) = false", unique)
+	}
+
+	columns, err := db.Migrator().ColumnTypes(&kbSchemaUser{})
+	if err != nil {
+		t.Fatalf("ColumnTypes: %v", err)
+	}
+	if len(columns) != 3 {
+		t.Fatalf("ColumnTypes returned %d columns, want 3", len(columns))
+	}
+	indexes, err := db.Migrator().GetIndexes(&kbSchemaUser{})
+	if err != nil {
+		t.Fatalf("GetIndexes: %v", err)
+	}
+	foundIndex := false
+	for _, index := range indexes {
+		if index.Name() == "kb_it_schema_name_idx" {
+			foundIndex = true
+			break
+		}
+	}
+	if !foundIndex {
+		t.Fatalf("GetIndexes = %v, want kb_it_schema_name_idx", indexes)
+	}
+	tableType, err := db.Migrator().TableType(&kbSchemaUser{})
+	if err != nil {
+		t.Fatalf("TableType: %v", err)
+	}
+	if tableType.Schema() != schema || tableType.Name() != schemaTestTable {
+		t.Fatalf("TableType = %s/%s, want %s/%s", tableType.Schema(), tableType.Name(), schema, schemaTestTable)
+	}
+
+	row := &kbSchemaUser{Name: "alice", Email: "alice@example.com"}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("Create in schema %s: %v", schema, err)
+	}
+	var loaded kbSchemaUser
+	if err := db.First(&loaded, row.ID).Error; err != nil {
+		t.Fatalf("First in schema %s: %v", schema, err)
+	}
+	if loaded.Name != "alice" || loaded.Email != "alice@example.com" {
+		t.Fatalf("row in schema = %+v, want the inserted values", loaded)
+	}
+
+	recorder := &sqlRecorder{}
+	stable := openConfig(t, env, nil, gorm.Config{Logger: recorder})
+	if err := stable.AutoMigrate(&kbSchemaUser{}); err != nil {
+		t.Fatalf("repeated schema AutoMigrate: %v", err)
+	}
+	for _, stmt := range recorder.stmts {
+		upper := strings.ToUpper(strings.TrimSpace(stmt))
+		if strings.HasPrefix(upper, "ALTER") || strings.HasPrefix(upper, "CREATE") || strings.HasPrefix(upper, "COMMENT") {
+			t.Fatalf("repeated schema AutoMigrate issued %q", stmt)
+		}
+	}
+}
+
+const preparedMigrateTable = "kb_it_prepared_migrate"
+
+type kbPreparedMigrate struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string
+}
+
+func (kbPreparedMigrate) TableName() string { return preparedMigrateTable }
+
+type kbPreparedMigrateExtra struct {
+	ID    uint64 `gorm:"primaryKey"`
+	Name  string
+	Extra string `gorm:"size:30"`
+}
+
+func (kbPreparedMigrateExtra) TableName() string { return preparedMigrateTable }
+
+// runPreparedMigration proves a cached prepared statement is discarded after a
+// column is added, so the next query sees the new table shape.
+func runPreparedMigration(t *testing.T, env string) {
+	t.Helper()
+	db := openConfig(t, env, nil, gorm.Config{PrepareStmt: true})
+
+	drop := func() { _ = db.Migrator().DropTable(preparedMigrateTable) }
+	drop()
+	t.Cleanup(drop)
+
+	if err := db.AutoMigrate(&kbPreparedMigrate{}); err != nil {
+		t.Fatalf("AutoMigrate initial model: %v", err)
+	}
+	row := &kbPreparedMigrate{Name: "before"}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var warm kbPreparedMigrate
+	if err := db.First(&warm, row.ID).Error; err != nil {
+		t.Fatalf("First before migration: %v", err)
+	}
+
+	if err := db.AutoMigrate(&kbPreparedMigrateExtra{}); err != nil {
+		t.Fatalf("AutoMigrate added column: %v", err)
+	}
+	if !db.Migrator().HasColumn(&kbPreparedMigrateExtra{}, "Extra") {
+		t.Fatal("new column missing after prepared-statement migration")
+	}
+	var after kbPreparedMigrateExtra
+	if err := db.First(&after, row.ID).Error; err != nil {
+		t.Fatalf("First after prepared-statement migration: %v", err)
+	}
+	if after.Name != "before" || after.Extra != "" {
+		t.Fatalf("row after migration = %+v, want the old row", after)
+	}
+	inserted := &kbPreparedMigrateExtra{Name: "after", Extra: "value"}
+	if err := db.Create(inserted).Error; err != nil {
+		t.Fatalf("Create after migration: %v", err)
+	}
+	var reread kbPreparedMigrateExtra
+	if err := db.First(&reread, inserted.ID).Error; err != nil {
+		t.Fatalf("First after insert: %v", err)
+	}
+	if reread.Extra != "value" {
+		t.Fatalf("Extra = %q, want value", reread.Extra)
+	}
+}
+
+const reprepareTable = "kb_it_reprepare"
+
+type kbReprepare struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string
+}
+
+func (kbReprepare) TableName() string { return reprepareTable }
+
+// runPreparedReprepare proves a GORM prepared statement survives the server
+// dropping all prepared statements (go-kingbase v0.2.0 re-prepares the handle).
+func runPreparedReprepare(t *testing.T, env string) {
+	t.Helper()
+	db := openConfig(t, env, nil, gorm.Config{PrepareStmt: true})
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	drop := func() { _ = db.Migrator().DropTable(reprepareTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbReprepare{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	row := &kbReprepare{Name: "cached"}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var warm kbReprepare
+	if err := db.First(&warm, row.ID).Error; err != nil {
+		t.Fatalf("First before DEALLOCATE: %v", err)
+	}
+
+	if _, err := kingbase.WithConn(db, func(ctx context.Context, conn *sql.Conn) (struct{}, error) {
+		_, err := conn.ExecContext(ctx, "DEALLOCATE ALL")
+		return struct{}{}, err
+	}); err != nil {
+		t.Fatalf("DEALLOCATE ALL: %v", err)
+	}
+	var again kbReprepare
+	if err := db.First(&again, row.ID).Error; err != nil {
+		t.Fatalf("First after DEALLOCATE ALL: %v", err)
+	}
+	if again.Name != "cached" {
+		t.Fatalf("row after DEALLOCATE ALL = %+v, want cached", again)
+	}
+}
+
+// runSessionReset proves a pooled SET is reset before the next checkout, so one
+// GORM caller cannot leak session state into another (go-kingbase v0.2.0).
+func runSessionReset(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	if err := db.Exec("SET search_path TO pg_catalog").Error; err != nil {
+		t.Skipf("SET search_path is not available in this mode: %v", err)
+	}
+	var path string
+	if err := db.Raw("SHOW search_path").Row().Scan(&path); err != nil {
+		t.Fatalf("SHOW search_path: %v", err)
+	}
+	if strings.Contains(strings.ToLower(path), "pg_catalog") {
+		t.Fatalf("search_path = %q after checkout, want the session baseline", path)
+	}
+}
+
+const bridgeTable = "kb_it_bridge"
+
+type kbBridge struct {
+	ID   uint64 `gorm:"primaryKey"`
+	Name string `gorm:"size:40"`
+}
+
+func (kbBridge) TableName() string { return bridgeTable }
+
+// runExtensionBridge exercises the options.go bridge against a real server:
+// per-connection metadata, COPY OUT on a borrowed connection, COPY IN text and
+// binary through TxConn, and a cursor on the transaction.
+func runExtensionBridge(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+
+	drop := func() { _ = db.Migrator().DropTable(bridgeTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbBridge{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	meta, err := kingbase.WithConn(db, func(_ context.Context, conn *sql.Conn) (kdriver.ServerMetadata, error) {
+		return kdriver.ConnectionMetadata(conn)
+	})
+	if err != nil {
+		t.Fatalf("WithConn metadata: %v", err)
+	}
+	if meta.Mode != modeOf(db) {
+		t.Fatalf("ConnectionMetadata mode = %s, want %s", meta.Mode, modeOf(db))
+	}
+
+	if err := bridgeCopyIn(db, false, 1001, "copy-in"); err != nil {
+		t.Fatalf("COPY IN text: %v", err)
+	}
+	if err := bridgeCopyIn(db, true, 1002, ""); err != nil {
+		t.Fatalf("COPY IN binary: %v", err)
+	}
+	var textRow, binaryRow kbBridge
+	if err := db.First(&textRow, 1001).Error; err != nil {
+		t.Fatalf("read COPY IN text row: %v", err)
+	}
+	if textRow.Name != "copy-in" {
+		t.Fatalf("COPY IN text row = %+v, want copy-in", textRow)
+	}
+	if err := db.First(&binaryRow, 1002).Error; err != nil {
+		t.Fatalf("read COPY IN binary row: %v", err)
+	}
+	if binaryRow.ID != 1002 {
+		t.Fatalf("COPY IN binary row = %+v, want id 1002", binaryRow)
+	}
+
+	payload, err := bridgeCopyOut(db)
+	if err != nil {
+		t.Fatalf("COPY OUT: %v", err)
+	}
+	for _, want := range []string{"copy-in", "1002"} {
+		if !strings.Contains(string(payload), want) {
+			t.Fatalf("COPY OUT payload %q does not contain %q", payload, want)
+		}
+	}
+
+	count, err := bridgeCursorCount(db)
+	if err != nil {
+		t.Fatalf("cursor through TxConn: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("cursor returned %d rows, want 2", count)
+	}
+}
+
+func bridgeCopyIn(db *gorm.DB, binary bool, id int64, name string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		sqlTx, err := kingbase.TxConn(tx)
+		if err != nil {
+			return err
+		}
+		statement, values := kdriver.CopyIn(bridgeTable, "id", "name"), []any{id, name}
+		if binary {
+			statement, values = kdriver.CopyInBinary(bridgeTable, "id"), []any{id}
+		}
+		stmt, err := sqlTx.Prepare(statement)
+		if err != nil {
+			return err
+		}
+		if _, err := stmt.Exec(values...); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+		if _, err := stmt.Exec(); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+		return stmt.Close()
+	})
+}
+
+func bridgeCopyOut(db *gorm.DB) ([]byte, error) {
+	return kingbase.WithConn(db, func(ctx context.Context, conn *sql.Conn) ([]byte, error) {
+		rows, err := conn.QueryContext(ctx,
+			"COPY (SELECT id, name FROM "+kdriver.QuoteIdentifier(bridgeTable)+" ORDER BY id) TO STDOUT")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		var out []byte
+		for rows.Next() {
+			var chunk []byte
+			if err := rows.Scan(&chunk); err != nil {
+				return nil, err
+			}
+			out = append(out, chunk...)
+		}
+		return out, rows.Err()
+	})
+}
+
+func bridgeCursorCount(db *gorm.DB) (int, error) {
+	var count int
+	err := db.Transaction(func(tx *gorm.DB) error {
+		sqlTx, err := kingbase.TxConn(tx)
+		if err != nil {
+			return err
+		}
+		ctx := context.Background()
+		const cursorName = "kb_it_bridge_cursor"
+		if _, err := sqlTx.ExecContext(ctx, "DECLARE "+kdriver.QuoteIdentifier(cursorName)+
+			" CURSOR FOR SELECT id, name FROM "+kdriver.QuoteIdentifier(bridgeTable)+" ORDER BY id"); err != nil {
+			return err
+		}
+		cursor, err := kdriver.NewCursor(sqlTx, cursorName)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = cursor.Close(ctx) }()
+		rows, err := cursor.Fetch(ctx, 10)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			count++
+		}
+		return rows.Err()
+	})
+	return count, err
+}
+
+const arrayTable = "kb_it_arrays"
+
+type kbArray struct {
+	ID   uint64                `gorm:"primaryKey"`
+	Tags kdriver.Array[string] `gorm:"type:text[]"`
+}
+
+func (kbArray) TableName() string { return arrayTable }
+
+// runArrays pins the documented array contract: the driver's value type plus an
+// explicit SQL type round-trips in the three modes that accept the [] syntax.
+func runArrays(t *testing.T, env string) {
+	t.Helper()
+	db := open(t, env)
+	if modeOf(db) == kdriver.ModeSQLServer {
+		t.Skip("SQL Server mode rejects the [] array syntax")
+	}
+
+	drop := func() { _ = db.Migrator().DropTable(arrayTable) }
+	drop()
+	t.Cleanup(drop)
+	if err := db.AutoMigrate(&kbArray{}); err != nil {
+		t.Fatalf("AutoMigrate array table: %v", err)
+	}
+	row := &kbArray{Tags: kdriver.Array[string]{
+		Elements: []string{"alpha", "b,c", `d"e`},
+		Valid:    true,
+	}}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("Create array row: %v", err)
+	}
+	var loaded kbArray
+	if err := db.First(&loaded, row.ID).Error; err != nil {
+		t.Fatalf("First array row: %v", err)
+	}
+	if !loaded.Tags.Valid || !slices.Equal(loaded.Tags.Elements, row.Tags.Elements) {
+		t.Fatalf("Tags = %+v, want %+v", loaded.Tags, row.Tags)
 	}
 }

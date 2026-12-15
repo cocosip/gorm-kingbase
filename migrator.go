@@ -25,6 +25,105 @@ type Migrator struct {
 	profile modeProfile
 }
 
+// tableRef is the schema and table a statement addresses. schema is empty when
+// the statement does not name one, in which case current_schema() applies.
+// table is the bare, server-truncated table name; full keeps the model's
+// spelling (schema.table when qualified) for GORM's constraint naming.
+type tableRef struct {
+	schema string
+	table  string
+	full   string
+}
+
+// tableRefOf resolves the schema and table of a statement. GORM moves a
+// schema-qualified table into TableExpr (`"schema"."table"`) and leaves Table
+// bare, so both spellings are checked. A qualified value passed as a string
+// (Migrator().HasTable("other.users")) keeps the dot in Table.
+func tableRefOf(stmt *gorm.Statement) tableRef {
+	full := stmt.Table
+	if stmt.Schema != nil && stmt.Schema.Table != "" {
+		full = stmt.Schema.Table
+	}
+	schema, table := splitTableName(full)
+	if schema == "" && stmt.TableExpr != nil {
+		if s, t, ok := splitQuotedTableExpr(stmt.TableExpr.SQL); ok {
+			schema, table = s, t
+		}
+	}
+	if table == "" {
+		table = stmt.Table
+	}
+	return tableRef{
+		schema: truncateIdentifier(schema),
+		table:  truncateIdentifier(table),
+		full:   full,
+	}
+}
+
+// splitTableName splits one schema-qualified name. More than one dot is left
+// alone: the caller has a name this migrator cannot qualify safely.
+func splitTableName(name string) (schema, table string) {
+	if strings.Count(name, ".") == 1 {
+		if i := strings.IndexByte(name, '.'); i > 0 && i < len(name)-1 {
+			return name[:i], name[i+1:]
+		}
+	}
+	return "", name
+}
+
+// splitQuotedTableExpr extracts the schema and table from the quoted
+// `"schema"."table"` expression GORM builds for a schema-qualified model.
+func splitQuotedTableExpr(expr string) (schema, table string, ok bool) {
+	first, rest, ok := cutQuotedIdentifier(expr)
+	if !ok || len(rest) < 2 || rest[0] != '.' {
+		return "", "", false
+	}
+	second, tail, ok := cutQuotedIdentifier(rest[1:])
+	if !ok || tail != "" {
+		return "", "", false
+	}
+	return first, second, true
+}
+
+func cutQuotedIdentifier(s string) (value, rest string, ok bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", "", false
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		if s[i] != '"' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '"' {
+			b.WriteByte('"')
+			i++
+			continue
+		}
+		return b.String(), s[i+1:], true
+	}
+	return "", "", false
+}
+
+// schemaCondition returns the catalog predicate for a schema column and the
+// argument it binds, if any. An unqualified table keeps comparing against
+// current_schema(); a qualified one compares against the named schema.
+func (r tableRef) schemaCondition(column string) (string, []any) {
+	if r.schema == "" {
+		return column + " = current_schema()", nil
+	}
+	return column + " = ?", []any{r.schema}
+}
+
+// qualifiedName is the table name handed to GORM when the probe statement must
+// address an explicit schema.
+func (r tableRef) qualifiedName() string {
+	if r.schema == "" {
+		return r.table
+	}
+	return r.schema + "." + r.table
+}
+
 // Migrator implements gorm.Dialector.
 func (d *Dialector) Migrator(db *gorm.DB) gorm.Migrator {
 	return Migrator{
@@ -45,6 +144,7 @@ func (m Migrator) CreateTable(values ...interface{}) error {
 	if err := m.Migrator.CreateTable(values...); err != nil {
 		return err
 	}
+	m.resetPreparedStmts()
 	for _, value := range m.ReorderModels(values, false) {
 		if err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
 			if stmt.Schema == nil {
@@ -67,11 +167,29 @@ func (m Migrator) CreateTable(values ...interface{}) error {
 	return nil
 }
 
+// DropTable drops the table with CASCADE, matching GORM's PostgreSQL driver.
+// A table referenced by another table's foreign key cannot be dropped without
+// it (SQLSTATE 2BP01); CASCADE drops the dependent constraint, not the other
+// table.
+func (m Migrator) DropTable(values ...interface{}) error {
+	values = m.ReorderModels(values, false)
+	tx := m.DB.Session(&gorm.Session{})
+	for i := len(values) - 1; i >= 0; i-- {
+		if err := m.RunWithValue(values[i], func(stmt *gorm.Statement) error {
+			return tx.Exec("DROP TABLE IF EXISTS ? CASCADE", m.CurrentTable(stmt)).Error
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AddColumn adds one column, then applies the comment its model declares.
 func (m Migrator) AddColumn(value interface{}, field string) error {
 	if err := m.Migrator.AddColumn(value, field); err != nil {
 		return err
 	}
+	m.resetPreparedStmts()
 	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
 		if stmt.Schema == nil {
 			return nil
@@ -93,6 +211,7 @@ func (m Migrator) CreateIndex(value interface{}, name string) error {
 		if stmt.Schema == nil {
 			return errors.New("failed to get schema")
 		}
+		ref := tableRefOf(stmt)
 		index := stmt.Schema.LookIndex(name)
 		if index == nil {
 			return fmt.Errorf("failed to create index with name %s", name)
@@ -129,9 +248,14 @@ func (m Migrator) CreateIndex(value interface{}, name string) error {
 		if index.Comment == "" {
 			return nil
 		}
+		comment := clause.Expr{SQL: m.Explain("?", index.Comment)}
+		if ref.schema != "" {
+			return m.DB.Exec("COMMENT ON INDEX ?.? IS ?",
+				clause.Column{Name: ref.schema},
+				clause.Column{Name: index.Name}, comment).Error
+		}
 		return m.DB.Exec("COMMENT ON INDEX ? IS ?",
-			clause.Column{Name: index.Name},
-			clause.Expr{SQL: m.Dialector.Explain("?", index.Comment)}).Error
+			clause.Column{Name: index.Name}, comment).Error
 	})
 }
 
@@ -280,17 +404,32 @@ type columnCatalogData struct {
 // them fails: GORM's nullable and default handling stays intact, and the miss is
 // logged instead of being mistaken for "no difference".
 func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
-	columnTypes, err := m.Migrator.ColumnTypes(value)
-	if err != nil {
-		return nil, err
-	}
-
-	var table string
-	if err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
-		table = stmt.Table
+	columnTypes := make([]gorm.ColumnType, 0)
+	var ref tableRef
+	execErr := m.RunWithValue(value, func(stmt *gorm.Statement) (err error) {
+		ref = tableRefOf(stmt)
+		// Address the qualified table explicitly; GORM's generic probe uses the
+		// bare stmt.Table and would read the current schema instead.
+		rows, err := m.DB.Session(&gorm.Session{}).Table(ref.qualifiedName()).Limit(1).Rows()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := rows.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}()
+		rawColumnTypes, err := rows.ColumnTypes()
+		if err != nil {
+			return err
+		}
+		for _, c := range rawColumnTypes {
+			columnTypes = append(columnTypes, migrator.ColumnType{SQLColumnType: c})
+		}
 		return nil
-	}); err != nil {
-		return columnTypes, nil
+	})
+	if execErr != nil {
+		return columnTypes, execErr
 	}
 
 	needLength, needCatalog := columnMetadataNeeds(columnTypes)
@@ -298,9 +437,9 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 		return columnTypes, nil
 	}
 
-	data := m.readColumnCatalog(table, needLength, needCatalog)
+	data := m.readColumnCatalog(ref, needLength, needCatalog)
 	for i, columnType := range columnTypes {
-		view := m.columnView(columnType, table, data)
+		view := m.columnView(columnType, ref, data)
 		if view.lengthKnown || view.nullableKnown || view.defaultKnown ||
 			view.commentKnown || view.uniqueKnown {
 			columnTypes[i] = view
@@ -334,12 +473,13 @@ func columnMetadataNeeds(columnTypes []gorm.ColumnType) (needLength, needCatalog
 
 // readColumnCatalog runs the catalog queries a table needs. A failed query is
 // logged and its answer stays empty; the others still apply.
-func (m Migrator) readColumnCatalog(table string, needLength, needCatalog bool) columnCatalogData {
+func (m Migrator) readColumnCatalog(ref tableRef, needLength, needCatalog bool) columnCatalogData {
 	var data columnCatalogData
 	var err error
+	table := ref.qualifiedName()
 
 	if needLength {
-		if data.lengths, err = m.characterLengths(table); err != nil {
+		if data.lengths, err = m.characterLengths(ref); err != nil {
 			m.warn("read declared lengths of %q: %v", table, err)
 			data.lengths = nil
 		}
@@ -347,17 +487,17 @@ func (m Migrator) readColumnCatalog(table string, needLength, needCatalog bool) 
 	if !needCatalog {
 		return data
 	}
-	if data.nullability, data.defaults, err = m.columnCatalog(table); err != nil {
+	if data.nullability, data.defaults, err = m.columnCatalog(ref); err != nil {
 		m.warn("read nullability and defaults of %q: %v", table, err)
 		data.nullability, data.defaults = nil, nil
 	}
-	if data.comments, err = m.columnComments(table); err != nil {
+	if data.comments, err = m.columnComments(ref); err != nil {
 		m.warn("read comments of %q: %v", table, err)
 		data.comments = nil
 	} else {
 		data.commentsOK = true
 	}
-	if data.uniques, err = m.uniqueColumns(table); err != nil {
+	if data.uniques, err = m.uniqueColumns(ref); err != nil {
 		m.warn("read unique constraints of %q: %v", table, err)
 		data.uniques = nil
 	} else {
@@ -367,7 +507,7 @@ func (m Migrator) readColumnCatalog(table string, needLength, needCatalog bool) 
 }
 
 // columnView overlays one column's catalog answers on the driver metadata.
-func (m Migrator) columnView(columnType gorm.ColumnType, table string, data columnCatalogData) columnView {
+func (m Migrator) columnView(columnType gorm.ColumnType, ref tableRef, data columnCatalogData) columnView {
 	view := columnView{columnMetadata: columnType}
 	if _, ok := columnType.Nullable(); !ok {
 		if nullable, found := data.nullability[columnType.Name()]; found {
@@ -385,7 +525,7 @@ func (m Migrator) columnView(columnType gorm.ColumnType, table string, data colu
 	if _, ok := columnType.Unique(); !ok && data.uniquesOK {
 		// Only a GORM-named one-column constraint is reported: it is the shape
 		// MigrateColumnUnique can drop without touching a caller-made name.
-		expected := m.DB.NamingStrategy.UniqueName(table, columnType.Name())
+		expected := m.DB.NamingStrategy.UniqueName(ref.full, columnType.Name())
 		view.unique = data.uniques[columnType.Name()] == expected
 		view.uniqueKnown = true
 	}
@@ -413,14 +553,15 @@ func usableLength(columnType gorm.ColumnType) bool {
 // characterLengths reads the declared character length of every column in a
 // table. atttypmod stores it as a length plus a fixed header; characterLength
 // filters out "no length" and the unbounded sentinel.
-func (m Migrator) characterLengths(table string) (map[string]int64, error) {
+func (m Migrator) characterLengths(ref tableRef) (map[string]int64, error) {
+	schemaCondition, schemaArgs := ref.schemaCondition("n.nspname")
 	rows, err := m.DB.Raw(`
 SELECT a.attname, a.atttypmod
 FROM pg_attribute AS a
 JOIN pg_class AS t ON t.oid = a.attrelid
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
-WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.atttypmod > 0`,
-		truncateIdentifier(table)).Rows()
+WHERE t.relname = ? AND `+schemaCondition+` AND a.attnum > 0 AND a.atttypmod > 0`,
+		append([]any{ref.table}, schemaArgs...)...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -445,12 +586,13 @@ WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0 AND a.attt
 // columnCatalog reads nullability and default values for every column of a table
 // in one query. A default only enters the map when one is declared, so the
 // caller can tell "no default" from "not read".
-func (m Migrator) columnCatalog(table string) (nullability map[string]bool, defaults map[string]string, err error) {
+func (m Migrator) columnCatalog(ref tableRef) (nullability map[string]bool, defaults map[string]string, err error) {
+	schemaCondition, schemaArgs := ref.schemaCondition("table_schema")
 	rows, err := m.DB.Raw(`
 SELECT column_name, is_nullable, column_default
 FROM information_schema.columns
-WHERE table_schema = current_schema() AND table_name = ?`,
-		truncateIdentifier(table)).Rows()
+WHERE `+schemaCondition+` AND table_name = ?`,
+		append(schemaArgs, ref.table)...).Rows()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -479,15 +621,16 @@ WHERE table_schema = current_schema() AND table_name = ?`,
 // attribute of the column, keyed by its attnum in pg_description; a column
 // without one appears with no description, so the map covers every column and an
 // absent entry can only mean "not read".
-func (m Migrator) columnComments(table string) (map[string]string, error) {
+func (m Migrator) columnComments(ref tableRef) (map[string]string, error) {
+	schemaCondition, schemaArgs := ref.schemaCondition("n.nspname")
 	rows, err := m.DB.Raw(`
 SELECT a.attname, pd.description
 FROM pg_attribute AS a
 JOIN pg_class AS t ON t.oid = a.attrelid
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
 LEFT JOIN pg_description AS pd ON pd.objoid = t.oid AND pd.objsubid = a.attnum
-WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0`,
-		truncateIdentifier(table)).Rows()
+WHERE t.relname = ? AND `+schemaCondition+` AND a.attnum > 0`,
+		append([]any{ref.table}, schemaArgs...)...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +654,8 @@ WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0`,
 // column, keyed by that column. A constraint spanning several columns is
 // skipped: the model's unique tag always builds a one-column constraint, and
 // MigrateColumnUnique may only drop the constraint it named.
-func (m Migrator) uniqueColumns(table string) (map[string]string, error) {
+func (m Migrator) uniqueColumns(ref tableRef) (map[string]string, error) {
+	schemaCondition, schemaArgs := ref.schemaCondition("tc.table_schema")
 	rows, err := m.DB.Raw(`
 SELECT kcu.column_name, kcu.constraint_name
 FROM information_schema.table_constraints AS tc
@@ -519,8 +663,8 @@ JOIN information_schema.key_column_usage AS kcu
   ON kcu.constraint_schema = tc.constraint_schema
  AND kcu.table_name = tc.table_name
  AND kcu.constraint_name = tc.constraint_name
-WHERE tc.constraint_type = 'UNIQUE' AND tc.table_schema = current_schema() AND tc.table_name = ?`,
-		truncateIdentifier(table)).Rows()
+WHERE tc.constraint_type = 'UNIQUE' AND `+schemaCondition+` AND tc.table_name = ?`,
+		append(schemaArgs, ref.table)...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -610,6 +754,27 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 	return m.migrateColumnComment(value, field, columnType)
 }
 
+// MigrateColumnUnique uses the model's full table spelling for the constraint
+// name. GORM's generic version names it from the bare stmt.Table, which differs
+// for a schema-qualified model (uni_schema_table_column vs uni_table_column).
+func (m Migrator) MigrateColumnUnique(value interface{}, field *schema.Field, columnType gorm.ColumnType) error {
+	unique, ok := columnType.Unique()
+	if !ok || field.PrimaryKey {
+		return nil
+	}
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		ref := tableRefOf(stmt)
+		constraint := m.DB.NamingStrategy.UniqueName(ref.full, field.DBName)
+		if unique && !field.Unique {
+			return m.DB.Migrator().DropConstraint(value, constraint)
+		}
+		if !unique && field.Unique {
+			return m.DB.Migrator().CreateConstraint(value, constraint)
+		}
+		return nil
+	})
+}
+
 // migrateColumnComment applies the model's declared comment to the live column.
 // A model without a comment is not a request to delete one: a comment added
 // directly in the database stays, as it does with GORM's PostgreSQL driver.
@@ -682,10 +847,12 @@ func (m Migrator) alterNullability(value interface{}, field *schema.Field, notNu
 func (m Migrator) columnNullable(value interface{}, field *schema.Field) (bool, error) {
 	var isNullable string
 	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		ref := tableRefOf(stmt)
+		schemaCondition, schemaArgs := ref.schemaCondition("table_schema")
 		return m.DB.Raw(`
 SELECT is_nullable FROM information_schema.columns
-WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
-			truncateIdentifier(stmt.Table), field.DBName).Row().Scan(&isNullable)
+WHERE `+schemaCondition+` AND table_name = ? AND column_name = ?`,
+			append(schemaArgs, ref.table, field.DBName)...).Row().Scan(&isNullable)
 	})
 	return strings.EqualFold(isNullable, "YES"), err
 }
@@ -695,7 +862,7 @@ WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
 // with a syntax error (SQLSTATE 42601) in three of the four modes, so the
 // statements the server accepts are spelled here.
 func (m Migrator) AlterColumn(value interface{}, field string) error {
-	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
 		if stmt.Schema == nil {
 			return fmt.Errorf("failed to look up field with name: %s", field)
 		}
@@ -726,6 +893,41 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		m.resetPreparedStmts()
+	}
+	return err
+}
+
+// DropColumn drops the column and then resets cached prepared statements, which
+// may still describe the removed column.
+func (m Migrator) DropColumn(value interface{}, field string) error {
+	if err := m.Migrator.DropColumn(value, field); err != nil {
+		return err
+	}
+	m.resetPreparedStmts()
+	return nil
+}
+
+// RenameColumn renames the column and then resets cached prepared statements,
+// whose result columns still carry the old name.
+func (m Migrator) RenameColumn(value interface{}, oldName, newName string) error {
+	if err := m.Migrator.RenameColumn(value, oldName, newName); err != nil {
+		return err
+	}
+	m.resetPreparedStmts()
+	return nil
+}
+
+// resetPreparedStmts clears GORM's prepared-statement cache after DDL that
+// changes a table's columns. The server-side statements describe the old shape.
+func (m Migrator) resetPreparedStmts() {
+	if !m.DB.PrepareStmt {
+		return
+	}
+	if pdb, ok := m.DB.ConnPool.(*gorm.PreparedStmtDB); ok {
+		pdb.Reset()
+	}
 }
 
 // defaultClause renders a field's declared default the way CreateTable does, or
@@ -788,10 +990,71 @@ func (m Migrator) CurrentDatabase() (name string) {
 // MySQL's SELECT DATABASE(), so it would filter on an empty schema.
 func (m Migrator) GetTables() ([]string, error) {
 	var tables []string
-	err := m.DB.Raw(
-		"SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
-	).Scan(&tables).Error
+	err := m.DB.Raw(`
+SELECT c.relname
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+ORDER BY c.relname`).Scan(&tables).Error
 	return tables, err
+}
+
+// HasColumn reads information_schema with the statement's schema, so a
+// schema-qualified model checks its own schema instead of the current one.
+func (m Migrator) HasColumn(value interface{}, field string) bool {
+	var count int64
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		ref := tableRefOf(stmt)
+		name := field
+		if stmt.Schema != nil {
+			if f := stmt.Schema.LookUpField(field); f != nil {
+				name = f.DBName
+			}
+		}
+		schemaCondition, schemaArgs := ref.schemaCondition("table_schema")
+		return m.DB.Raw(
+			"SELECT count(*) FROM information_schema.columns WHERE "+schemaCondition+" AND table_name = ? AND column_name = ?",
+			append(schemaArgs, ref.table, name)...,
+		).Row().Scan(&count)
+	})
+	return err == nil && count > 0
+}
+
+// HasConstraint reads table_constraints with the statement's schema.
+func (m Migrator) HasConstraint(value interface{}, name string) bool {
+	var count int64
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		ref := tableRefOf(stmt)
+		constraint, table := m.GuessConstraintInterfaceAndTable(stmt, name)
+		if constraint != nil {
+			name = constraint.GetName()
+		}
+		if table == "" {
+			table = ref.table
+		} else if schema, bare := splitTableName(table); schema != "" {
+			ref.schema = truncateIdentifier(schema)
+			table = bare
+		}
+		table = truncateIdentifier(table)
+		schemaCondition, schemaArgs := ref.schemaCondition("constraint_schema")
+		return m.DB.Raw(
+			"SELECT count(*) FROM INFORMATION_SCHEMA.table_constraints WHERE "+schemaCondition+" AND table_name = ? AND constraint_name = ?",
+			append(schemaArgs, table, truncateIdentifier(name))...,
+		).Row().Scan(&count)
+	})
+	return err == nil && count > 0
+}
+
+// DropConstraint uses the statement's table expression, so a schema-qualified
+// model drops its constraint in the named schema.
+func (m Migrator) DropConstraint(value interface{}, name string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if constraint, _ := m.GuessConstraintInterfaceAndTable(stmt, name); constraint != nil {
+			name = constraint.GetName()
+		}
+		return m.DB.Exec("ALTER TABLE ? DROP CONSTRAINT ?",
+			m.CurrentTable(stmt), clause.Column{Name: truncateIdentifier(name)}).Error
+	})
 }
 
 // HasIndex overrides the generic MySQL information_schema.statistics lookup.
@@ -804,9 +1067,11 @@ func (m Migrator) HasIndex(value interface{}, name string) bool {
 			}
 		}
 
+		ref := tableRefOf(stmt)
+		schemaCondition, schemaArgs := ref.schemaCondition("schemaname")
 		return m.DB.Raw(
-			"SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? AND indexname = ?",
-			truncateIdentifier(stmt.Table), truncateIdentifier(name),
+			"SELECT count(*) FROM pg_indexes WHERE "+schemaCondition+" AND tablename = ? AND indexname = ?",
+			append(schemaArgs, ref.table, truncateIdentifier(name))...,
 		).Row().Scan(&count)
 	})
 	if err != nil {
@@ -822,9 +1087,13 @@ func (m Migrator) HasIndex(value interface{}, name string) bool {
 func (m Migrator) HasTable(value interface{}) bool {
 	var count int64
 	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		ref := tableRefOf(stmt)
+		schemaCondition, schemaArgs := ref.schemaCondition("n.nspname")
 		return m.DB.Raw(
-			"SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'",
-			truncateIdentifier(stmt.Table),
+			"SELECT count(*) FROM pg_catalog.pg_class AS c "+
+				"JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "+
+				"WHERE "+schemaCondition+" AND c.relname = ? AND c.relkind IN ('r', 'p')",
+			append(schemaArgs, ref.table)...,
 		).Row().Scan(&count)
 	})
 	return err == nil && count > 0
@@ -839,6 +1108,12 @@ func (m Migrator) DropIndex(value interface{}, name string) error {
 			}
 		}
 
+		ref := tableRefOf(stmt)
+		if ref.schema != "" {
+			return m.DB.Exec("DROP INDEX IF EXISTS ?.?",
+				clause.Column{Name: ref.schema},
+				clause.Column{Name: truncateIdentifier(name)}).Error
+		}
 		return m.DB.Exec("DROP INDEX IF EXISTS ?", clause.Column{Name: truncateIdentifier(name)}).Error
 	})
 }
@@ -855,6 +1130,13 @@ func (m Migrator) RenameIndex(value interface{}, oldName, newName string) error 
 			}
 		}
 
+		ref := tableRefOf(stmt)
+		if ref.schema != "" {
+			return m.DB.Exec("ALTER INDEX ?.? RENAME TO ?",
+				clause.Column{Name: ref.schema},
+				clause.Column{Name: truncateIdentifier(oldName)},
+				clause.Column{Name: truncateIdentifier(newName)}).Error
+		}
 		return m.DB.Exec("ALTER INDEX ? RENAME TO ?",
 			clause.Column{Name: truncateIdentifier(oldName)},
 			clause.Column{Name: truncateIdentifier(newName)}).Error
@@ -870,11 +1152,13 @@ func (m Migrator) GetIndexes(dst interface{}) ([]gorm.Index, error) {
 	indexes := make([]gorm.Index, 0)
 
 	err := m.RunWithValue(dst, func(stmt *gorm.Statement) error {
-		columns, err := m.columnNamesByAttnum(stmt.Table)
+		ref := tableRefOf(stmt)
+		columns, err := m.columnNamesByAttnum(ref)
 		if err != nil {
 			return err
 		}
 
+		schemaCondition, schemaArgs := ref.schemaCondition("n.nspname")
 		rows, err := m.DB.Raw(`
 SELECT i.relname AS index_name,
        ix.indisunique AS is_unique,
@@ -884,8 +1168,8 @@ FROM pg_index AS ix
 JOIN pg_class AS i ON i.oid = ix.indexrelid
 JOIN pg_class AS t ON t.oid = ix.indrelid
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
-WHERE t.relname = ? AND n.nspname = current_schema()
-ORDER BY i.relname`, stmt.Table).Rows()
+WHERE t.relname = ? AND `+schemaCondition+`
+ORDER BY i.relname`, append([]any{ref.table}, schemaArgs...)...).Rows()
 		if err != nil {
 			return err
 		}
@@ -903,7 +1187,7 @@ ORDER BY i.relname`, stmt.Table).Rows()
 			}
 
 			index := &migrator.Index{
-				TableName:       stmt.Table,
+				TableName:       ref.table,
 				NameValue:       name,
 				PrimaryKeyValue: sql.NullBool{Bool: primary, Valid: true},
 				UniqueValue:     sql.NullBool{Bool: unique, Valid: true},
@@ -925,13 +1209,15 @@ ORDER BY i.relname`, stmt.Table).Rows()
 
 // columnNamesByAttnum maps a table's attribute numbers to their column names, so
 // an index's indkey list can be read without an array literal.
-func (m Migrator) columnNamesByAttnum(table string) (map[string]string, error) {
+func (m Migrator) columnNamesByAttnum(ref tableRef) (map[string]string, error) {
+	schemaCondition, schemaArgs := ref.schemaCondition("n.nspname")
 	rows, err := m.DB.Raw(`
 SELECT a.attnum::text AS attnum, a.attname AS column_name
 FROM pg_attribute AS a
 JOIN pg_class AS t ON t.oid = a.attrelid
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
-WHERE t.relname = ? AND n.nspname = current_schema() AND a.attnum > 0`, table).Rows()
+WHERE t.relname = ? AND `+schemaCondition+` AND a.attnum > 0`,
+		append([]any{ref.table}, schemaArgs...)...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -954,18 +1240,30 @@ func (m Migrator) TableType(dst interface{}) (gorm.TableType, error) {
 	var tableType migrator.TableType
 
 	err := m.RunWithValue(dst, func(stmt *gorm.Statement) error {
+		ref := tableRefOf(stmt)
+		schemaCondition, schemaArgs := ref.schemaCondition("n.nspname")
 		if err := m.DB.Raw(`
-SELECT table_schema, table_name, table_type
-FROM information_schema.tables
-WHERE table_schema = current_schema() AND table_name = ?`, stmt.Table).
+SELECT n.nspname AS table_schema, c.relname AS table_name,
+       CASE c.relkind::text
+         WHEN 'v' THEN 'VIEW'
+         WHEN 'f' THEN 'FOREIGN TABLE'
+         WHEN 'm' THEN 'MATERIALIZED VIEW'
+         ELSE 'BASE TABLE'
+       END AS table_type
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE `+schemaCondition+` AND c.relname = ?`,
+			append(schemaArgs, ref.table)...).
 			Row().Scan(&tableType.SchemaValue, &tableType.NameValue, &tableType.TypeValue); err != nil {
 			return err
 		}
+		schemaCondition, schemaArgs = ref.schemaCondition("n.nspname")
 		return m.DB.Raw(`
 SELECT obj_description(t.oid, 'pg_class')
 FROM pg_class AS t
 JOIN pg_namespace AS n ON n.oid = t.relnamespace
-WHERE t.relname = ? AND n.nspname = current_schema()`, stmt.Table).
+WHERE t.relname = ? AND `+schemaCondition+` `,
+			append([]any{ref.table}, schemaArgs...)...).
 			Row().Scan(&tableType.CommentValue)
 	})
 

@@ -53,15 +53,28 @@ type scriptedAnswer struct {
 
 // scriptedPool is both the driver's state and the query log.
 type scriptedPool struct {
-	mu      sync.Mutex
-	answers []scriptedAnswer
-	queries []string
+	mu         sync.Mutex
+	answers    []scriptedAnswer
+	queries    []string
+	statements []scriptedStatement
 }
 
-func (p *scriptedPool) record(query string) {
+// scriptedStatement is one recorded statement with the arguments it was given,
+// so a test can assert the schema and table a catalog query addresses.
+type scriptedStatement struct {
+	query string
+	args  []driver.Value
+}
+
+func (p *scriptedPool) record(query string, args []driver.NamedValue) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.queries = append(p.queries, query)
+	values := make([]driver.Value, len(args))
+	for i := range args {
+		values[i] = args[i].Value
+	}
+	p.statements = append(p.statements, scriptedStatement{query: query, args: values})
 }
 
 func (p *scriptedPool) answer(query string) (scriptedAnswer, bool) {
@@ -80,6 +93,20 @@ func (p *scriptedPool) executed() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.queries...)
+}
+
+// recorded returns the statements and their arguments, in order.
+func (p *scriptedPool) recorded() []scriptedStatement {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]scriptedStatement, len(p.statements))
+	for i, statement := range p.statements {
+		out[i] = scriptedStatement{
+			query: statement.query,
+			args:  append([]driver.Value(nil), statement.args...),
+		}
+	}
+	return out
 }
 
 // The driver is registered once and holds no state of its own: sql.Open is given
@@ -104,17 +131,25 @@ func (scriptedDriver) Open(dsn string) (driver.Conn, error) {
 
 type scriptedConn struct{ pool *scriptedPool }
 
-func (c *scriptedConn) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("scripted: prepared statements are not supported")
+func (c *scriptedConn) Prepare(query string) (driver.Stmt, error) {
+	return &scriptedStmt{pool: c.pool, query: query}, nil
 }
 
 func (c *scriptedConn) Close() error { return nil }
 
 func (c *scriptedConn) Begin() (driver.Tx, error) { return scriptedTx{}, nil }
 
-func (c *scriptedConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	c.pool.record(query)
-	answer, ok := c.pool.answer(query)
+func (c *scriptedConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.pool.exec(query, args)
+}
+
+func (c *scriptedConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.pool.query(query, args)
+}
+
+func (p *scriptedPool) exec(query string, args []driver.NamedValue) (driver.Result, error) {
+	p.record(query, args)
+	answer, ok := p.answer(query)
 	if !ok {
 		return nil, fmt.Errorf("scripted: no answer for exec %q", query)
 	}
@@ -124,9 +159,9 @@ func (c *scriptedConn) ExecContext(_ context.Context, query string, _ []driver.N
 	return scriptedResult{}, nil
 }
 
-func (c *scriptedConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.pool.record(query)
-	answer, ok := c.pool.answer(query)
+func (p *scriptedPool) query(query string, args []driver.NamedValue) (driver.Rows, error) {
+	p.record(query, args)
+	answer, ok := p.answer(query)
 	if !ok {
 		return nil, fmt.Errorf("scripted: no answer for query %q", query)
 	}
@@ -134,6 +169,32 @@ func (c *scriptedConn) QueryContext(_ context.Context, query string, _ []driver.
 		return nil, answer.err
 	}
 	return &scriptedRows{columns: answer.columns, values: answer.rows, rowErr: answer.rowErr}, nil
+}
+
+// scriptedStmt lets a test exercise GORM's PrepareStmt cache against the same
+// scripted answers.
+type scriptedStmt struct {
+	pool  *scriptedPool
+	query string
+}
+
+func (s *scriptedStmt) Close() error  { return nil }
+func (s *scriptedStmt) NumInput() int { return -1 }
+
+func (s *scriptedStmt) Exec(args []driver.Value) (driver.Result, error) {
+	return s.pool.exec(s.query, namedValues(args))
+}
+
+func (s *scriptedStmt) Query(args []driver.Value) (driver.Rows, error) {
+	return s.pool.query(s.query, namedValues(args))
+}
+
+func namedValues(args []driver.Value) []driver.NamedValue {
+	values := make([]driver.NamedValue, len(args))
+	for i, value := range args {
+		values[i] = driver.NamedValue{Ordinal: i + 1, Value: value}
+	}
+	return values
 }
 
 type scriptedTx struct{}

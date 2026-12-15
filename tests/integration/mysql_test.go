@@ -28,3 +28,10 @@ func TestMySQLNamingAndOptions(t *testing.T)     { runNamingAndOptions(t, "KINGB
 func TestMySQLQuerySurface(t *testing.T)         { runQuerySurface(t, "KINGBASE_MYSQL_DSN") }
 func TestMySQLLockingModes(t *testing.T)         { runLockingModes(t, "KINGBASE_MYSQL_DSN") }
 func TestMySQLMigrationConflicts(t *testing.T)   { runMigrationConflicts(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLSchemaQualified(t *testing.T)      { runSchemaQualified(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLPreparedMigration(t *testing.T)    { runPreparedMigration(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLPreparedReprepare(t *testing.T)    { runPreparedReprepare(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLSessionReset(t *testing.T)         { runSessionReset(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLExtensionBridge(t *testing.T)      { runExtensionBridge(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLArrays(t *testing.T)               { runArrays(t, "KINGBASE_MYSQL_DSN") }
+func TestMySQLDropTableCascade(t *testing.T)     { runDropTableCascade(t, "KINGBASE_MYSQL_DSN") }

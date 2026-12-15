@@ -46,8 +46,7 @@ type Config struct {
 	// WithoutReturning drops RETURNING from the create clauses, for a proxy that
 	// rejects it. A generated key cannot be read back without RETURNING: supply
 	// the key yourself, or enable the driver's get_last_insert_id, which recovers
-	// it in pg mode only (the identity column does not set MySQL mode's
-	// LAST_INSERT_ID, and the other modes have no capture).
+	// one generated key per statement in every mode (batch inserts are rejected).
 	WithoutReturning bool
 
 	// SkipInitializeWithVersion skips version recording. It never skips mode
@@ -259,9 +258,15 @@ func (d *Dialector) readServerInfo(pool gorm.ConnPool, internal bool) (serverInf
 		return serverInfo{}, fmt.Errorf("kingbase: read connection metadata: %w", err)
 	}
 
-	return serverInfo{
-		mode:         md.Mode,
-		modeVerified: md.ModeVerified,
-		version:      newServerVersion(md.ServerVersion, md.Release),
-	}, nil
+	return serverInfoFromMetadata(md, d.Config.SkipInitializeWithVersion), nil
+}
+
+// serverInfoFromMetadata keeps the mode answer always (SQL generation depends on
+// it) and records the version only when SkipInitializeWithVersion is not set.
+func serverInfoFromMetadata(md kdriver.ServerMetadata, skipVersion bool) serverInfo {
+	info := serverInfo{mode: md.Mode, modeVerified: md.ModeVerified}
+	if !skipVersion {
+		info.version = newServerVersion(md.ServerVersion, md.Release)
+	}
+	return info
 }

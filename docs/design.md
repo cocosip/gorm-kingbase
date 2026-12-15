@@ -6,16 +6,16 @@ modes**: `pg`, `oracle`, `mysql` and `sqlserver`. See [development.md](developme
 and acceptance status.
 
 - Module path: `github.com/cocosip/gorm-kingbase`; package name: `kingbase`
-- Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); v1.25+ is a compatibility target,
-  and support claims require a completed version matrix
-- Driver baseline: `github.com/cocosip/go-kingbase` **v0.1.2**
+- Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); it is the only version this
+  module is tested against. Older GORM versions are not currently claimed as supported.
+- Driver baseline: `github.com/cocosip/go-kingbase` **v0.2.0**
 - Go version: 1.26.0, as required by the underlying driver
 
 ---
 
 ## 1. Background and constraints
 
-### 1.1 What the driver provides (verified against go-kingbase v0.1.2, current pin v0.1.3)
+### 1.1 What the driver provides (verified against go-kingbase v0.2.0)
 
 | Capability | Details | Implications for GORM |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ and acceptance status.
 | Generated IDs | `LastInsertId` is an opt-in, single-row, single generated integral column capture (`get_last_insert_id`); otherwise it returns a typed unavailable/overflow error, never `0` | Create must use `RETURNING`, not `LastInsertId` (§6.5) |
 | Type catalog | Read from the server at connect; no built-in OID table; mode-specific type families exist (`tinyint` … `nvarchar`, `datetime`, `money`, `uint4`, `uint8`); unknown types stay `string`/`[]byte` | `DataTypeOf` must only emit type names the target mode accepts, and explicit `type:` tags always pass through (§7) |
 | Values | Standard scalars map to `int64`, `float64`, `bool`, `string`, `[]byte`, `time.Time`; `numeric`/`money` stay exact decimal **text**; arrays use the driver's `kdriver.Array[T]` with an explicit `type:` tag; date/timestamp use `time.Time` for years 1..9999 as the session renders them | Model scanning works for ordinary GORM fields; decimal fields scanned into `float64`/`string` are supported by `database/sql` conversion, but exact decimals should use `string` or a caller scanner |
-| Extensions | `CopyIn`/`CopyInBinary`/`CopyOut`, `NewCursor(tx, name)`, `NewListener`, `sql.Out` routine arguments (PG/Oracle/MySQL), `QuoteIdentifier`, `VarChar` wrappers, `ConnectionMetadata` | Exposed through `options.go` helpers instead of being hidden behind the `Dialector` interface (§11) |
+| Extensions | `CopyIn`/`CopyInBinary`/`CopyInRaw*`/`CopyOut`, `NewCursor(tx, name)`, `NewListener`, `sql.Out` routine arguments (PG/Oracle/MySQL), `QuoteIdentifier`, `VarChar` wrappers, `ConnectionMetadata` | Exposed through `options.go` helpers instead of being hidden behind the `Dialector` interface (§11) |
 | Transport security | `sslmode` defaults to `require`; there is never a TLS→plaintext downgrade | Documentation and examples must pass `sslmode` explicitly |
 
 Two driver behaviours are recorded because they shape this dialect: `ConnectionMetadata` reports
@@ -55,8 +55,9 @@ failed with SQLSTATE 22021).
   not a MySQL server.
 - **KingbaseES V8 / V8R6** deployments. The driver scopes live acceptance to V9 PG-wire; V8 support is
   not claimed here.
-- **TLS live acceptance.** The driver's TLS trust policy is implemented and covered offline; this project
-  inherits that boundary and does not re-verify TLS.
+- **TLS certificate verification policy.** The driver's TLS trust policy is implemented and covered
+  offline; the 2026-12-15 live matrix exercises TLS with `sslmode=require` on the test deployment and does
+  not independently re-verify `verify-full` hostname/CA checks.
 - ORM behaviour outside the GORM dialector contract (no query builder, no migration framework, no
   connection pool manager).
 
@@ -440,6 +441,8 @@ PostgreSQL-compatible — which is most of it:
 | `ColumnTypes` | Fills in what a `RowDescription` cannot carry, from the catalog, one query per table and only when a column needs it: the declared width SQL Server mode leaves unreported (`pg_attribute.atttypmod`, with the mode's `nvarchar(max)` sentinel reported as unknown), nullability (`is_nullable`), the default value (`column_default`, normalized past the cast the server adds), the column comment (`pg_description`), and the GORM-named single-column unique constraint (`information_schema.table_constraints`/`key_column_usage`). Without the width a `size:` change is invisible (character **and** binary); without nullability no `not null` change can be detected; without the default every `default:` tag would look like a change; without the comment or the unique constraint neither can be migrated. A failed catalog query is logged and the answers that did arrive are kept |
 | `AlterColumn` | GORM's generic form puts `FullDataTypeOf` — the whole column definition, including `NOT NULL` and `DEFAULT` — into `ALTER … ALTER COLUMN … TYPE`, which the server rejects (`SQLSTATE 42601`) in three of the four modes. The override emits the statements the server accepts: `DROP DEFAULT`, `TYPE <type>` with the type inlined, then `SET DEFAULT <expr>` when the model declares one. The default is cleared first because the server revalidates it against the new type, and SQL Server mode's `bit` column above a boolean default rejects the `TYPE` step otherwise. Nullability is applied separately (§8 `MigrateColumn`) |
 | `MigrateColumn` | Wraps the generic call in a normalized column view: the driver reports internal type names (`INT8`, `FLOAT8`, `BYTEA`, `NUMERIC`) and byte widths (`Length()=8` for `int8`, `float8`, `timestamptz`), which the generic comparison treats as SQL spellings and character lengths. Live, that produced `ALTER COLUMN … TYPE bigint GENERATED BY DEFAULT AS IDENTITY` on every second `AutoMigrate` (SQLSTATE 42601) in `pg`, and spurious `ALTER COLUMN` statements in the other three modes. The wrapper maps the reported names to each mode's generated base spelling (per-profile `typeAliases`) and reports `Length()` only for character and binary types, through the column view. Defaults keep GORM's comparison. It then applies nullability (`SET`/`DROP NOT NULL`) and the declared column comment itself, for two reasons: GORM's only branch for nullability spells `ALTER COLUMN … TYPE`, which cannot change a constraint and is a syntax error with `NOT NULL` in three modes (and SQL Server mode's `TYPE` form silently drops an existing `NOT NULL`), and its only branch for a comment re-runs that whole type change when a `COMMENT ON COLUMN` suffices. A comment is only ever set, never cleared, so a comment added directly in the database survives AutoMigrate. A test asserts that a repeated `AutoMigrate` issues no `ALTER TABLE` at all |
+| `HasColumn`, `HasConstraint`, `DropConstraint`, `MigrateColumnUnique`, `ColumnTypes` | Read or address the schema named by a schema-qualified `TableName()`: catalog queries bind the explicit schema instead of `current_schema()`, the `ColumnTypes` probe uses the qualified table, and unique-constraint names use GORM's full `schema.table` spelling |
+| `CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn`, `RenameColumn` | Reset GORM's `PreparedStmtDB` cache after column-changing DDL, because a cached statement still describes the old table shape |
 
 Feature flags (`Config.DontSupportRenameIndex`, `DontSupportRenameColumn`, `DontSupportNullAsDefaultValue`,
 …) are set per mode only where verified; the default is "supported", and a mode that rejects a DDL form
@@ -448,9 +451,10 @@ gets its flag plus a regression test.
 `information_schema` is the primary catalog because it is standard and least likely to be hidden by a
 compatibility mode; `pg_catalog` is used only where it carries data `information_schema` lacks, which is
 why `ColumnTypes` reads `atttypmod` and the comment (`pg_description`) there, while `is_nullable`, the
-default value and the unique constraint come from `information_schema`. The catalog lookups are filtered
-on `current_schema()`: a schema-qualified `TableName` is not honored by the migrator (see
-compatibility.md, known limitations). AutoMigrate never creates named types, arrays, or extensions.
+default value and the unique constraint come from `information_schema`. A schema-qualified `TableName`
+(`schema.table`) is split into schema and bare table for every catalog lookup and DDL statement; a table
+with no qualifier keeps filtering on `current_schema()`. AutoMigrate never creates named types, arrays, or
+extensions.
 
 ---
 
@@ -463,6 +467,7 @@ compatibility.md, known limitations). AutoMigrate never creates named types, arr
 | `23505` unique violation | `gorm.ErrDuplicatedKey` |
 | `23503` foreign key violation | `gorm.ErrForeignKeyViolated` |
 | `23514` check violation | `gorm.ErrCheckConstraintViolated` |
+| `42703` undefined column | `gorm.ErrInvalidField` |
 
 Rules:
 
@@ -523,7 +528,8 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 - `sql.Out` routine arguments need no helper: GORM's `Raw` already passes `sql.Out` through.
 - `ConnectionMetadata` is reachable through `WithConn` for per-connection diagnostics.
 - `example_test.go` carries compile-checked examples for COPY OUT, COPY IN, cursors, listeners,
-  `sql.Out` and `ConnectionMetadata`; they carry no output block because they need a live deployment.
+  `sql.Out` and `ConnectionMetadata`; they carry no output block. The integration suite's
+  `Test*ExtensionBridge` exercises metadata, COPY text/binary and a cursor live in all four modes.
 
 ---
 
@@ -546,7 +552,8 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    generated-key population (single and batch), upsert per mode, pagination, two-session locking
    (`NOWAIT`/`SKIP LOCKED`), prepared statements, `WithoutReturning`, the query surface, type and
    calendar boundaries, identifier truncation, sizing options, migration conflicts and error
-   translation. A missing DSN is a **skip**, never a pass. Test functions are named `TestPg…`,
+   translation, schema-qualified tables, prepared-statement migration/re-prepare, session reset, the
+   extension bridge and arrays. A missing DSN is a **skip**, never a pass. Test functions are named `TestPg…`,
    `TestOracle…`, `TestMySQL…`, `TestSQLServer…` so the documented `-run` filters select them; a filter
    that matches no test reports success with nothing run and is never acceptance.
 4. **Cross-mode matrix runner** (`cmd/gorm-kbtest`, G54): one binary that runs the same case list against
@@ -602,6 +609,14 @@ The two later cases cover index DDL in every mode (`HasIndex`, `GetIndexes` with
 accepted and rejected spelling probes; the M3 matrix runner (G54) and extension bridge (G56/G57) are the
 remaining M3 items.
 
+Post-M3 acceptance record (2026-12-15, `172.16.2.101`, KingbaseES V009R001C010, `server_version` 12.1,
+go-kingbase v0.2.0, TLS `sslmode=require`): 29 cases per mode, 115 passed, 0 failed, 1 skipped
+(`TestSQLServerArrays`, because SQL Server mode rejects the `[]` syntax). This run covers schema-qualified
+tables, prepared-statement cache reset and re-prepare, session reset, the extension bridge, arrays in
+the three supporting modes, error translation `23514`/`42703`, aborted-transaction commit handling,
+`DropTable` with a dependent foreign key, and the column-comment, unique, check and index-comment DDL
+added after the previous acceptance run.
+
 ---
 
 ## 15. Risks and open questions
@@ -609,7 +624,7 @@ remaining M3 items.
 | # | Risk/question | Mitigation |
 | --- | --- | --- |
 | R1 | Compatibility modes may reject PG-native syntax (`LIMIT`, `ON CONFLICT`, `RETURNING`) | Verified live: all four modes accept them, so the dialect emits the native forms and a mode without a profile fails closed. Re-run the matrix after a driver or server upgrade |
-| R2 | The driver is pre-1.0 (`v0.1.2`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
+| R2 | The driver is pre-1.0 (`v0.2.0`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
 | R3 | `ModeVerified=false` (declared, no server evidence) could hide a mismatch | The driver already fails known conflicts; record and surface the flag, and document that unverified modes are best-effort |
 | R4 | Oracle-mode identifier case conventions differ from `"lowercase"` quoting | Always quote; never uppercase; document the deviation and its migration implication |
 | R5 | A `uint64` cannot be both exact and association-friendly | One integral spelling per width keeps keys and foreign keys identical, so `uint64` stops at 2^63-1 and the server rejects a larger value instead of truncating it. Exact decimals stay available through `type:decimal(p,0)`; the boundary and the rejection are tested live |
