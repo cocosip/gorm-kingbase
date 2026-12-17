@@ -6,7 +6,7 @@ A [GORM](https://gorm.io) driver for [KingbaseES](https://www.kingbase.com.cn/),
 KingbaseES runs one **compatibility mode** per database. This driver supports all four modes over the
 same package:
 
-| Mode | `compatibility_mode` | Notes |
+| Mode | `compatibilityMode` | Notes |
 | --- | --- | --- |
 | PostgreSQL | `pg` | Baseline mode; SQL-standard spellings |
 | Oracle | `oracle` | Oracle-style DDL (`VARCHAR2`, `CLOB`, `BLOB`, `numeric`), integral identity keys |
@@ -16,8 +16,8 @@ same package:
 `auto` lets the driver discover the mode from the server; it fails at connect when the server reports no
 evidence, so a mode is never guessed. One `*gorm.DB` carries exactly one mode.
 
-`Config.Mode` overrides the DSN's `compatibility_mode`, and a declared mode is validated against the
-server's `database_mode`: a conflict fails the connection instead of running SQL against the wrong mode.
+`Config.Mode` overrides the DSN's `compatibilityMode` (`compatibility_mode` is also accepted).
+The driver checks any declared mode against the server's `database_mode` and rejects a conflict.
 
 ## Status
 
@@ -42,7 +42,7 @@ import (
 )
 
 db, err := gorm.Open(kingbase.Open(
-	"host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibility_mode=pg",
+	"host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibilityMode=pg",
 ), &gorm.Config{})
 ```
 
@@ -100,6 +100,9 @@ documents). An external `Conn` requires a concrete `Mode`.
 - **Prepared statements**: when `PrepareStmt: true`, GORM's statement cache is reset after column DDL
   (`CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn`, `RenameColumn`) and after `DropTable`, so a
   cached statement never describes the old table shape.
+- **Transactions**: with go-kingbase v0.2.1, the context that starts a transaction also bounds `COMMIT`.
+  If cancellation interrupts `COMMIT` after the command is sent, the driver can return
+  `*kdriver.UncertainError` because the server may have committed the transaction.
 - **`WithoutReturning`** is only for proxies that reject `RETURNING`; key population then depends on the
   driver's opt-in `get_last_insert_id`, which recovers a key on the same connection in every mode but
   cannot populate batch inserts.

@@ -229,12 +229,12 @@ golangci-lint run --build-tags=integration ./...
 Live acceptance (explicit, local; one DSN per mode):
 
 ```sh
-KINGBASE_PG_DSN="host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibility_mode=pg" \
+KINGBASE_PG_DSN="host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibilityMode=pg" \
   go test -tags=integration ./tests/integration -run Pg -count=1
 
-KINGBASE_ORACLE_DSN="... compatibility_mode=oracle"   go test -tags=integration ./tests/integration -run Oracle -count=1
-KINGBASE_MYSQL_DSN="... compatibility_mode=mysql"     go test -tags=integration ./tests/integration -run MySQL -count=1
-KINGBASE_SQLSERVER_DSN="... compatibility_mode=sqlserver" go test -tags=integration ./tests/integration -run SQLServer -count=1
+KINGBASE_ORACLE_DSN="... compatibilityMode=oracle"   go test -tags=integration ./tests/integration -run Oracle -count=1
+KINGBASE_MYSQL_DSN="... compatibilityMode=mysql"     go test -tags=integration ./tests/integration -run MySQL -count=1
+KINGBASE_SQLSERVER_DSN="... compatibilityMode=sqlserver" go test -tags=integration ./tests/integration -run SQLServer -count=1
 ```
 
 A skipped run (missing DSN) never counts as acceptance. Each mode's tests carry the matching name prefix

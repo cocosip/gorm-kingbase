@@ -29,9 +29,9 @@ type Config struct {
 	// dialector, and requires a concrete Mode.
 	Conn gorm.ConnPool
 
-	// Mode overrides the DSN/DriverConfig compatibility mode. The zero value
-	// (kdriver.ModeAuto) means "not set": let the driver discover the mode from
-	// the server, and fail at connect when the server reports no evidence.
+	// Mode overrides the DSN's compatibilityMode or DriverConfig.CompatibilityMode.
+	// With kdriver.ModeAuto, the driver discovers the mode from the server and
+	// fails at connect when the server reports no evidence.
 	Mode kdriver.CompatibilityMode
 
 	// DefaultStringSize is the column length used for strings without a size

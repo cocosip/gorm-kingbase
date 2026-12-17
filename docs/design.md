@@ -8,20 +8,20 @@ and acceptance status.
 - Module path: `github.com/cocosip/gorm-kingbase`; package name: `kingbase`
 - Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); it is the only version this
   module is tested against. Older GORM versions are not currently claimed as supported.
-- Driver baseline: `github.com/cocosip/go-kingbase` **v0.2.0**
+- Driver baseline: `github.com/cocosip/go-kingbase` **v0.2.1**
 - Go version: 1.26.0, as required by the underlying driver
 
 ---
 
 ## 1. Background and constraints
 
-### 1.1 What the driver provides (verified against go-kingbase v0.2.0)
+### 1.1 What the driver provides
 
 | Capability | Details | Implications for GORM |
 | --- | --- | --- |
 | Registration | Package `kingbase`, driver name `kingbase`, standard library only, no CGO | The dialect imports the package directly and does not need a blank import |
 | Entry points | `kingbase.ParseConfig(dsn) (*Config, error)` and `kingbase.NewConnector(cfg) (*Connector, error)` → `sql.OpenDB`; both DSN shapes (`key=value`, URL) are accepted and unknown parameters are errors | `Initialize` must use `sql.OpenDB(connector)` and must not invent a DSN format; the driver parser owns validation and defaults |
-| Compatibility modes | `ModeAuto`, `ModePG`, `ModeOracle`, `ModeMySQL`, `ModeSQLServer` (`Config.CompatibilityMode`, DSN `compatibility_mode` plus aliases) | One GORM `*gorm.DB` instance carries exactly one mode |
+| Compatibility modes | `ModeAuto`, `ModePG`, `ModeOracle`, `ModeMySQL`, `ModeSQLServer` (`Config.CompatibilityMode`, DSN `compatibilityMode` plus aliases) | One GORM `*gorm.DB` instance carries exactly one mode |
 | Mode authority | A declared mode is validated against the server's `database_mode`; a conflict fails the connection. `auto` requires server evidence and fails when none exists. The connector pins the resolved mode after the first connection | The dialect must never guess a mode, and must not treat "declared but unverified" as verified |
 | Mode diagnostics | `kingbase.ConnectionMetadata(*sql.Conn) (ServerMetadata, error)` returns `ConfiguredMode`, `Mode`, `ModeSource`, `ModeVerified`, `Profile`, `ServerVersion`, `ServerVersionNum`, `Release`, `CatalogStatus` | Mode and version are read from connection diagnostics instead of probe SQL (§5) |
 | Placeholders | `?` is rewritten to `$n` for **every** mode; mixing `?` with `$n` is an error; native `:n` / `@var` pass through untouched in their own modes | `BindVarTo` emits `?` and generated SQL must never emit `$n` or bare `:name` |
@@ -71,7 +71,7 @@ the mode as a first-class input because it changes SQL generation, and never as 
 ### 2.1 Resolution rules
 
 ```
-Config.Mode (nonzero, concrete)  >  DSN/DriverConfig compatibility_mode  >  driver default (auto)
+Config.Mode (nonzero, concrete)  >  DSN compatibilityMode or DriverConfig.CompatibilityMode  >  driver default (auto)
 ```
 
 - `ModeAuto` means "let the driver discover it"; it is never a semantic default. `auto` fails at connect
@@ -181,7 +181,7 @@ networking: they record configuration and let `Initialize` return parsing/config
 `gorm.Open` reports failures in the normal way.
 
 ```go
-gorm.Open(kingbase.Open("host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibility_mode=pg"), &gorm.Config{})
+gorm.Open(kingbase.Open("host=127.0.0.1 port=54321 user=app password=secret dbname=app sslmode=disable compatibilityMode=pg"), &gorm.Config{})
 gorm.Open(kingbase.New(kingbase.Config{DriverConfig: cfg, Mode: kdriver.ModeOracle}), &gorm.Config{})
 ```
 

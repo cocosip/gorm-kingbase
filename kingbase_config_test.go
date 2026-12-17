@@ -71,7 +71,7 @@ func TestDriverConfigClonesStructuredConfig(t *testing.T) {
 }
 
 func TestDriverConfigParsesDSN(t *testing.T) {
-	cfg := Config{DSN: "host=db.example.com port=5433", Mode: kdriver.ModeSQLServer}
+	cfg := Config{DSN: "host=db.example.com port=5433 compatibilityMode=pg", Mode: kdriver.ModeSQLServer}
 	got, err := cfg.driverConfig()
 	if err != nil {
 		t.Fatalf("driverConfig: %v", err)
@@ -81,6 +81,17 @@ func TestDriverConfigParsesDSN(t *testing.T) {
 	}
 	if got.CompatibilityMode != kdriver.ModeSQLServer {
 		t.Fatalf("mode = %s, want the configured override", got.CompatibilityMode)
+	}
+
+	for _, key := range []string{"compatibilityMode", "compatibility_mode"} {
+		cfg := Config{DSN: "host=db.example.com " + key + "=pg"}
+		got, err := cfg.driverConfig()
+		if err != nil {
+			t.Fatalf("driverConfig with %s: %v", key, err)
+		}
+		if got.CompatibilityMode != kdriver.ModePG {
+			t.Errorf("mode with %s = %s, want pg", key, got.CompatibilityMode)
+		}
 	}
 
 	cfg = Config{DSN: "host=db.example.com"}
