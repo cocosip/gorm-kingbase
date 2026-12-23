@@ -568,15 +568,20 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 
 | Workflow | Trigger | Content |
 | --- | --- | --- |
-| `ci.yml` | push/PR to `master`/`main`, manual | Matrix build + unit tests on Linux/Windows/macOS (CGO disabled), race + coverage on Linux, integration-suite **compile** check (`go test -tags=integration ./... -run '^$'`), gofmt/`go mod tidy -diff`, actionlint, golangci-lint |
-| `codeql.yml` | push/PR, weekly, manual | Go static analysis |
-| `release.yml` | tag `v*` | tests, build, changelog from git history, GitHub release |
+| `ci.yml` | push to `master`/`main`/`develop` and tags `v*`, PR, manual | Linux test job (`go test ./...` offline, root-package coverage floor 96% with artifact, integration-suite **compile** check); platform job on Linux arm64/Windows/macOS (build, vet, unit tests); lint (gofmt, `go mod tidy -diff`, actionlint, golangci-lint); Linux race job; five-target CGO-disabled cross-build; tag-only release job gated on all five jobs |
+| `codeql.yml` | push to `master`/`main`/`develop` and tags `v*`, PR, weekly, manual | Go static analysis |
+| `release.yml` | `workflow_call` from the `ci.yml` release job | changelog from git history, prerelease classification, GitHub release; no duplicate tests or builds |
 | `dependabot.yml` | weekly | grouped GitHub Actions and Go module updates |
 
 Rules:
 
 - CI never requires a live database. Live acceptance is an explicit, local, documented run; CI only
   proves the integration suite compiles.
+- Coverage is measured on the library root package (`.`) so the live acceptance runners in `cmd/`
+  do not dilute the denominator; `go test ./...` still runs every offline package test.
+- A tag release is created only after test, platform, lint, race and build all pass. Prerelease tags
+  (`rc`, `alpha`, `beta`, `pre`, `dev`, `snapshot`, `nightly`) are published as prereleases and are
+  not marked latest.
 - `golangci-lint` config is committed (`.golangci.yml`); `gofmt -l` and `go mod tidy -diff` must be clean.
 - `.gitattributes` normalizes every text file to LF (`* text=auto eol=lf`) so a Windows checkout with
   `core.autocrlf=true` cannot make `gofmt -l` disagree with Linux CI.
