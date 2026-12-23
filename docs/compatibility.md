@@ -10,11 +10,17 @@ carried here.
 | --- | --- |
 | Server | KingbaseES V009R001C010, `server_version` `12.1`, `172.16.2.101`, four instances, TLS on (matrix run uses `sslmode=require`) |
 | Modes and ports | `oracle` 54321, `mysql` 54322, `pg` 54323, `sqlserver` 54324 (database `appdb`) |
-| Driver | `github.com/cocosip/go-kingbase` v0.2.0 |
+| Driver | `github.com/cocosip/go-kingbase` v0.2.0 (the last live acceptance run; the module now pins v0.3.0) |
 | GORM | `gorm.io/gorm` v1.31.2 |
 | Dialector | `github.com/cocosip/gorm-kingbase` (this module) |
 | Last full acceptance run | 2026-12-15, go-kingbase v0.2.0, 29 integration cases per mode, 115 pass, 0 fail, 1 skip (SQL Server `Test*Arrays`: server rejects `[]`) |
-| Re-validation | next run after any driver or server upgrade |
+| Pinned baseline | go-kingbase v0.3.0 on Go 1.27.0; offline suite green, live re-validation pending |
+| Re-validation | v0.3.0 pending: next full four-mode run against the deployment above |
+
+The feature rows below record the 2026-12-15 live run on go-kingbase v0.2.0. The v0.3.0 upgrade fixes
+COPY completion errors being masked by stream-state errors and raises the driver's Go baseline to
+1.27.0; its exported API is unchanged. Rows stay attributed to the run that verified them until the
+v0.3.0 re-validation completes.
 
 ## Feature × mode
 

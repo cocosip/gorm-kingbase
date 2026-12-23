@@ -8,8 +8,8 @@ and acceptance status.
 - Module path: `github.com/cocosip/gorm-kingbase`; package name: `kingbase`
 - Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); it is the only version this
   module is tested against. Older GORM versions are not currently claimed as supported.
-- Driver baseline: `github.com/cocosip/go-kingbase` **v0.2.1**
-- Go version: 1.26.0, as required by the underlying driver
+- Driver baseline: `github.com/cocosip/go-kingbase` **v0.3.0**
+- Go version: 1.27.0, as required by the underlying driver
 
 ---
 
@@ -617,6 +617,12 @@ the three supporting modes, error translation `23514`/`42703`, aborted-transacti
 `DropTable` with a dependent foreign key, and the column-comment, unique, check and index-comment DDL
 added after the previous acceptance run.
 
+v0.3.0 upgrade record (2026-12-23, offline only): the module moves to go-kingbase v0.3.0 and declares
+Go 1.27.0, the driver's new baseline. v0.3.0 fixes COPY completion errors being masked by stream-state
+errors; its exported API is unchanged. Under Go 1.27.5, `go build`, `go vet`, `go test`, `go test -race`,
+the integration compile check, `gofmt -l` and `go mod tidy -diff` pass. The four-mode live
+re-validation on v0.3.0 is pending, so the 2026-12-15 v0.2.0 run above remains the latest live evidence.
+
 ---
 
 ## 15. Risks and open questions
@@ -624,7 +630,7 @@ added after the previous acceptance run.
 | # | Risk/question | Mitigation |
 | --- | --- | --- |
 | R1 | Compatibility modes may reject PG-native syntax (`LIMIT`, `ON CONFLICT`, `RETURNING`) | Verified live: all four modes accept them, so the dialect emits the native forms and a mode without a profile fails closed. Re-run the matrix after a driver or server upgrade |
-| R2 | The driver is pre-1.0 (`v0.2.0`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
+| R2 | The driver is pre-1.0 (`v0.3.0`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
 | R3 | `ModeVerified=false` (declared, no server evidence) could hide a mismatch | The driver already fails known conflicts; record and surface the flag, and document that unverified modes are best-effort |
 | R4 | Oracle-mode identifier case conventions differ from `"lowercase"` quoting | Always quote; never uppercase; document the deviation and its migration implication |
 | R5 | A `uint64` cannot be both exact and association-friendly | One integral spelling per width keeps keys and foreign keys identical, so `uint64` stops at 2^63-1 and the server rejects a larger value instead of truncating it. Exact decimals stay available through `type:decimal(p,0)`; the boundary and the rejection are tested live |
@@ -652,4 +658,4 @@ added after the previous acceptance run.
 | --- | --- | --- |
 | D1 | Module path / GitHub owner | `github.com/cocosip/gorm-kingbase`, matching the driver and the reference project |
 | D2 | License | Apache License 2.0, matching the base driver; `LICENSE` is committed and the README states it |
-| D3 | Minimum Go version | 1.26.0, the driver's baseline |
+| D3 | Minimum Go version | 1.27.0, the driver's baseline |

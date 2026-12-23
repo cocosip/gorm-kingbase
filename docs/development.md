@@ -5,7 +5,8 @@ tracks progress directly; this file is the single source of truth for "what is d
 
 **Current progress: 38 / 38 M-phase tasks completed. Post-M3 hardening G60–G74 is implemented;
 G60–G68, G70, G73 and G74 are live-verified on 2026-12-15 against the TLS-enabled KingbaseES deployment
-(go-kingbase v0.2.0), while G69/G71/G72 are offline-verified.**
+(go-kingbase v0.2.0), while G69/G71/G72 are offline-verified. The v0.3.0 release baseline G75
+(go-kingbase v0.3.0, Go 1.27.0) is implemented and offline-verified; its live re-validation is pending.**
 
 **M2 and most of M3 are closed.** All four compatibility modes (`pg`, `oracle`, `mysql`, `sqlserver`) are
 implemented and accepted against the same live KingbaseES V009R001C010 deployment (`server_version` 12.1,
@@ -276,3 +277,23 @@ The v0.2.0 re-validation ran on 2026-12-15 against the TLS-enabled KingbaseES V0
 | G74 | `DropTable` CASCADE | Match GORM's PostgreSQL driver: `DROP TABLE IF EXISTS <table> CASCADE`; a parent referenced by a foreign key drops and the referencing child table remains | Offline `TestDropTableUsesCascadeAndQualifiedTable`; all four modes live-verified by `Test*DropTableCascade`; without CASCADE the server rejects with `SQLSTATE 2BP01` | ✅ implemented, live |
 
 Dependency note: the v0.2.0 upgrade changed behavior only; its exported API is unchanged from v0.1.3.
+
+---
+
+## 10. Post-M3 upgrade (2026-12-23: go-kingbase v0.3.0, Go 1.27.0 baseline)
+
+| ID | Task | Scope | Acceptance | Status |
+| --- | --- | --- | --- | --- |
+| G75 | Dependency and toolchain | Pin go-kingbase v0.3.0 (from v0.2.1); set `go 1.27.0`; CI/CodeQL/Release use Go 1.27.0; `gorm.io/gorm` stays v1.31.2 and `golang.org/x/text` stays v0.45.0, both already latest | `go build`, `go vet`, `go test`, `go test -race`, integration compile, `gofmt -l`, `go mod tidy -diff`, `go mod verify` under Go 1.27.5; docs baselines updated | ✅ implemented, offline (live re-validation pending) |
+
+Dependency note: the v0.3.0 upgrade fixes COPY completion errors being masked by stream-state errors
+and raises the driver's Go baseline to 1.27.0; its exported API is unchanged. The latest live
+four-mode acceptance remains the 2026-12-15 run on go-kingbase v0.2.0 (115 pass, 0 fail, 1 skip).
+
+### Release checklist (v0.3.0)
+
+- [x] `go.mod` declares Go 1.27.0 and pins go-kingbase v0.3.0; `go.sum` tidied and verified
+- [x] CI, CodeQL and Release workflows install Go 1.27.0
+- [x] README, design and compatibility baselines updated; historical live evidence stays labelled v0.2.0
+- [ ] Live four-mode re-validation on go-kingbase v0.3.0, recording server version and pass/fail/skip counts
+- [ ] Tag `v0.3.0`; `.github/workflows/release.yml` generates the changelog and publishes the GitHub release

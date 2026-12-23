@@ -32,6 +32,11 @@ mode rejects the `[]` syntax), `DropTable` with a dependent foreign key (`CASCAD
 column-comment, unique-constraint, check-constraint and partial-index forms. The accepted and rejected SQL forms, and the cause of every known limitation, are
 recorded in [docs/compatibility.md](docs/compatibility.md).
 
+**Release baseline (v0.3.0):** the module pins go-kingbase **v0.3.0** and requires **Go 1.27.0**.
+The live acceptance record above is the 2026-12-15 run on go-kingbase v0.2.0; the four-mode
+re-validation on v0.3.0 is pending. The driver change is a COPY completion-error fix plus the Go
+baseline, with no exported API change.
+
 ## Quick start
 
 ```go
@@ -100,7 +105,7 @@ documents). An external `Conn` requires a concrete `Mode`.
 - **Prepared statements**: when `PrepareStmt: true`, GORM's statement cache is reset after column DDL
   (`CreateTable`, `AddColumn`, `AlterColumn`, `DropColumn`, `RenameColumn`) and after `DropTable`, so a
   cached statement never describes the old table shape.
-- **Transactions**: with go-kingbase v0.2.1, the context that starts a transaction also bounds `COMMIT`.
+- **Transactions**: since go-kingbase v0.2.1, the context that starts a transaction also bounds `COMMIT`.
   If cancellation interrupts `COMMIT` after the command is sent, the driver can return
   `*kdriver.UncertainError` because the server may have committed the transaction.
 - **`WithoutReturning`** is only for proxies that reject `RETURNING`; key population then depends on the
@@ -157,7 +162,7 @@ bridge against a live server (`Test*ExtensionBridge`); and
 
 ## Development
 
-Requires Go 1.26.0 or newer.
+Requires Go 1.27.0 or newer.
 
 ```sh
 go build ./...
