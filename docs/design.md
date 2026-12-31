@@ -2,13 +2,13 @@
 
 This document defines the GORM dialector built on [go-kingbase](https://github.com/cocosip/go-kingbase)
 (the `database/sql` driver), targeting KingbaseES **PG-wire V9** deployments in **all four compatibility
-modes**: `pg`, `oracle`, `mysql` and `sqlserver`. See [development.md](development.md) for implementation
-and acceptance status.
+modes**: `pg`, `oracle`, `mysql` and `sqlserver`. See [compatibility.md](compatibility.md) for the live
+evidence and support claims and [changelog.md](changelog.md) for release history.
 
 - Module path: `github.com/cocosip/gorm-kingbase`; package name: `kingbase`
 - Development baseline: `gorm.io/gorm` **v1.31.2** (current latest); it is the only version this
   module is tested against. Older GORM versions are not currently claimed as supported.
-- Driver baseline: `github.com/cocosip/go-kingbase` **v0.3.0**
+- Driver baseline: `github.com/cocosip/go-kingbase` **v0.4.0**
 - Go version: 1.27.0, as required by the underlying driver
 
 ---
@@ -24,7 +24,7 @@ and acceptance status.
 | Compatibility modes | `ModeAuto`, `ModePG`, `ModeOracle`, `ModeMySQL`, `ModeSQLServer` (`Config.CompatibilityMode`, DSN `compatibilityMode` plus aliases) | One GORM `*gorm.DB` instance carries exactly one mode |
 | Mode authority | A declared mode is validated against the server's `database_mode`; a conflict fails the connection. `auto` requires server evidence and fails when none exists. The connector pins the resolved mode after the first connection | The dialect must never guess a mode, and must not treat "declared but unverified" as verified |
 | Mode diagnostics | `kingbase.ConnectionMetadata(*sql.Conn) (ServerMetadata, error)` returns `ConfiguredMode`, `Mode`, `ModeSource`, `ModeVerified`, `Profile`, `ServerVersion`, `ServerVersionNum`, `Release`, `CatalogStatus` | Mode and version are read from connection diagnostics instead of probe SQL (§5) |
-| Placeholders | `?` is rewritten to `$n` for **every** mode; mixing `?` with `$n` is an error; native `:n` / `@var` pass through untouched in their own modes | `BindVarTo` emits `?` and generated SQL must never emit `$n` or bare `:name` |
+| Placeholders | `?` is rewritten to `$n` for **every** mode; since go-kingbase v0.4.0, PG mode also rewrites `:n` positional binds (occurrence order) and `$name` named binds, while compatibility modes keep native `:n` / `@var` pass-through; mixing placeholder families is an error | `BindVarTo` emits `?` and generated SQL must never emit `$n` or bare `:name` |
 | Identifier quoting | `"` is a quote character in all four modes; backticks are additionally scanned in MySQL mode and brackets in SQLServer mode | One double-quote implementation serves all modes |
 | Errors | `*kingbase.Error` with SQLSTATE in `Code` plus `Message`, `Detail`, `Hint`, `ConstraintName`, …; `*kingbase.UncertainError` marks "may have executed" | `Translate` maps by SQLSTATE and must not retry uncertain failures (§9) |
 | Generated IDs | `LastInsertId` is an opt-in, single-row, single generated integral column capture (`get_last_insert_id`); otherwise it returns a typed unavailable/overflow error, never `0` | Create must use `RETURNING`, not `LastInsertId` (§6.5) |
@@ -56,8 +56,10 @@ failed with SQLSTATE 22021).
 - **KingbaseES V8 / V8R6** deployments. The driver scopes live acceptance to V9 PG-wire; V8 support is
   not claimed here.
 - **TLS certificate verification policy.** The driver's TLS trust policy is implemented and covered
-  offline; the 2026-12-15 live matrix exercises TLS with `sslmode=require` on the test deployment and does
-  not independently re-verify `verify-full` hostname/CA checks.
+  offline, and go-kingbase v0.4.0 proves `require`/`verify-ca`/`verify-full` (with CA, client certificate
+  material and missing/wrong-CA rejection) live on its deployment. This module's 2026-12-15 live matrix
+  exercises TLS with `sslmode=require` and does not independently re-verify `verify-full` hostname/CA
+  checks.
 - ORM behaviour outside the GORM dialector contract (no query builder, no migration framework, no
   connection pool manager).
 
@@ -104,8 +106,9 @@ All mode differences live in one `modeProfile` value selected once in `Initializ
 | Time column | `timestamptz(p)` | same | same | same |
 | Migrator catalog | `information_schema` (+ `pg_catalog`) | same | same | same |
 
-Every cell above is confirmed against a live deployment in that mode; the evidence and the accepted
-and rejected spelling probes are in [compatibility.md](compatibility.md). Earlier drafts of this table
+Every cell above is confirmed against a live deployment in that mode (2026-12-15, go-kingbase v0.2.0);
+the evidence and the accepted and rejected spelling probes are in [compatibility.md](compatibility.md).
+Earlier drafts of this table
 contained `verify` cells and fallbacks (`MERGE`, `ON DUPLICATE KEY UPDATE`, `FOR SHARE`→`FOR UPDATE`,
 `OFFSET … FETCH`); live runs showed that `LIMIT`/`OFFSET`, `FOR SHARE`, `ON CONFLICT` and `RETURNING`
 are accepted in all four modes, so those fallbacks were deleted instead of shipped. The two cells that
@@ -131,16 +134,16 @@ gorm-kingbase/
 ├── dialect.go           # modeProfile per mode, QuoteTo, BindVarTo, DefaultValueOf, Explain, SavePoint
 ├── datatype.go          # DataTypeOf per mode, string sizing, identity DDL, width tables
 ├── migrator.go          # Migrator: generic reuse, index/catalog helpers, per-mode column normalization
-├── error_translator.go  # *kingbase.Error SQLSTATE → gorm.ErrDuplicatedKey / ErrForeignKeyViolated
+├── error_translator.go  # *kingbase.Error SQLSTATE → GORM sentinel errors
 ├── version.go           # raw server version/release recording
-├── options.go           # pinned-connection bridge for COPY, cursors, listeners, sql.Out (G56)
+├── options.go           # pinned-connection bridge for COPY, cursors, listeners, sql.Out
 ├── doc.go               # package documentation
 ├── *_test.go            # offline unit and SQL-snapshot tests
 ├── docs/
 │   ├── design.md        # this document
-│   ├── development.md   # task list, progress, acceptance status
-│   └── compatibility.md # feature × mode × version matrix and live evidence
-├── cmd/gorm-kbtest/     # standalone behaviour matrix runner across modes (G54)
+│   ├── compatibility.md # feature × mode × version matrix and live evidence
+│   └── changelog.md     # release history and per-release notes
+├── cmd/gorm-kbtest/     # standalone behaviour matrix runner across modes
 └── tests/integration/   # build tag `integration`, DSNs from environment
 ```
 
@@ -169,10 +172,11 @@ type Config struct {
     SkipInitializeWithVersion bool    // skip version recording, never mode resolution
     ServerVersion             string  // supplied version; skips the version query for external pools
 
-    // Internal state, fixed by Initialize.
+    // Internal state, fixed during Apply/Initialize.
     mode        kdriver.CompatibilityMode
     modeVerified bool
-    version     version
+    version     serverVersion
+    nowFuncSet  bool
 }
 ```
 
@@ -201,7 +205,7 @@ Rules:
    `schema.NamingStrategy{IdentifierMaxLength: 63}`, matching the PG-wire 63-byte identifier limit
    (`NAMEDATALEN` 64). GORM then truncates deterministically (prefix + 8-hex hash), so a name stays
    stable across migrations and cannot collide after silent server-side truncation. A caller-supplied
-   naming strategy is never mutated; the limit is re-verified per mode in M2/M3.
+   naming strategy is never mutated.
 
 ---
 
@@ -214,13 +218,14 @@ Initialize(db)
  ├─ 3. Read connection metadata from ONE borrowed *sql.Conn via kingbase.ConnectionMetadata
  │      → effective mode, ModeVerified, ServerVersion/Release (zero extra SQL, §5.1)
  │      → external Conn: requires concrete Mode; version from ServerVersion or one SELECT version()
- │        (that query is verified per mode in M2; SkipInitializeWithVersion avoids it)
+ │        (that query is verified against the live server in every mode; SkipInitializeWithVersion
+ │        avoids it)
  ├─ 4. Select the modeProfile; install NowFunc precision when the caller supplied none
  ├─ 5. Register callbacks: CreateClauses = [INSERT, VALUES, ON_CONFLICT, RETURNING]
  │      (RETURNING omitted when WithoutReturning; then Create falls back to the driver's opt-in
  │      LastInsertId path and its documented limits, §6.5)
- ├─ 6. Register mode-specific ClauseBuilders when the profile has any, without replacing
- │      caller-registered builders of the same name (pg needs none: GORM's defaults are correct)
+ ├─ 6. Leave GORM's ClauseBuilders untouched: its defaults for ON CONFLICT, FOR, LIMIT and OFFSET
+ │      are correct in all four modes, so no mode-specific override is registered
  ├─ 7. Attach the pool to db.ConnPool only after every fallible step succeeded
  └─ 8. Expose db.DB() through the real *sql.DB; implement SavePointerDialectorInterface
 ```
@@ -263,8 +268,9 @@ GORM v1.31.2 closes the pool obtained from `db.DB()` when `Dialector.Initialize`
 One implementation for all modes: wrap in `"`, double any embedded `"`, and pass through dotted segments
 individually. A segment that is already quoted (`"x"`, `` `x` ``, `[x]`) is preserved only when it is
 well formed; otherwise it is escaped like any other name, so the output always balances. Each segment is
-truncated to the server's 63 bytes here, which is the single place identifiers are written.
-double-quoted, because the driver's lexer accepts all three forms. Identifiers are **never** uppercased:
+truncated to the server's 63 bytes here, which is the single place identifiers are written. Every
+identifier is always double-quoted, because the driver's lexer accepts all three forms. Identifiers are
+**never** uppercased:
 GORM's `NamingStrategy` produces lowercase snake_case, and consistent quoting makes the name exact in
 every mode, including Oracle mode's uppercase folding for unquoted names. This deliberately differs from
 Oracle-client conventions and is documented in the README.
@@ -556,7 +562,7 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
    extension bridge and arrays. A missing DSN is a **skip**, never a pass. Test functions are named `TestPg…`,
    `TestOracle…`, `TestMySQL…`, `TestSQLServer…` so the documented `-run` filters select them; a filter
    that matches no test reports success with nothing run and is never acceptance.
-4. **Cross-mode matrix runner** (`cmd/gorm-kbtest`, G54): one binary that runs the same case list against
+4. **Cross-mode matrix runner** (`cmd/gorm-kbtest`): one binary that runs the same case list against
   every configured mode and writes a JSON report with pass/fail/skip counts, so mode
    parity is measurable instead of asserted.
 5. **Benchmarks and fuzz targets** (`bench_test.go`): `QuoteTo` and `DataTypeOf` benchmarks, and fuzz
@@ -570,7 +576,7 @@ func WithConn[T any](db *gorm.DB, fn func(ctx context.Context, conn *sql.Conn) (
 | --- | --- | --- |
 | `ci.yml` | push to `master`/`main`/`develop` and tags `v*`, PR, manual | Linux test job (`go test ./...` offline, root-package coverage floor 96% with artifact, integration-suite **compile** check); platform job on Linux arm64/Windows/macOS (build, vet, unit tests); lint (gofmt, `go mod tidy -diff`, actionlint, golangci-lint); Linux race job; five-target CGO-disabled cross-build; tag-only release job gated on all five jobs |
 | `codeql.yml` | push to `master`/`main`/`develop` and tags `v*`, PR, weekly, manual | Go static analysis |
-| `release.yml` | `workflow_call` from the `ci.yml` release job | changelog from git history, prerelease classification, GitHub release; no duplicate tests or builds |
+| `release.yml` | `workflow_call` from the `ci.yml` release job | release notes from git history, prerelease classification, GitHub release; no duplicate tests or builds |
 | `dependabot.yml` | weekly | grouped GitHub Actions and Go module updates |
 
 Rules:
@@ -585,48 +591,20 @@ Rules:
 - `golangci-lint` config is committed (`.golangci.yml`); `gofmt -l` and `go mod tidy -diff` must be clean.
 - `.gitattributes` normalizes every text file to LF (`* text=auto eol=lf`) so a Windows checkout with
   `core.autocrlf=true` cannot make `gofmt -l` disagree with Linux CI.
-- A release is cut only from a commit whose development plan shows every M-phase task `✅` for the
-  claimed scope.
+- A release is cut only from a commit whose CI jobs are green; each release records notable changes in
+  [changelog.md](changelog.md).
 
 ---
 
-## 14. Milestones
+## 14. Acceptance history
 
-| Phase | Scope | Acceptance |
+| Date | Driver baseline | Record |
 | --- | --- | --- |
-| **M0** | Repository skeleton: module, docs, CI/CD, lint, gitignore, gitattributes | `go build ./...`, `go vet ./...`, `go mod tidy -diff` and `gofmt -l` clean; workflow files present; docs reviewed |
-| **M1** | Fully usable **`pg` mode**: Config/entry points, metadata-driven mode resolution, Initialize, quoting, placeholders, types, RETURNING create, Migrator, error translation | Offline snapshots pass; live PG-mode CRUD/associations/transactions/migrations/generated keys/upsert/pagination pass with recorded versions |
-| **M2** | **`oracle` and `mysql` modes**: type tables, upsert, locking, pagination, Migrator catalog verification, error codes | Live CRUD/migrations/upsert per mode; every profile cell confirmed or replaced by a verified form |
-| **M3** | **`sqlserver` mode**, cross-mode matrix runner, `compatibility.md`, extension bridge docs | Live sqlserver acceptance; matrix report across all four modes; documented extension examples |
-
-M1 acceptance record (2026-12-01): KingbaseES V009R001C010, `ConnectionMetadata` reports
-`server_version="12.1"`, `mode=pg`, `ModeVerified=true`, go-kingbase v0.1.1. All nine tests that existed
-at that milestone
-pass (`CRUD`, generated keys single and batch, upsert, pagination and locking, savepoints, error
-translation, type round-trips including a `uint64` upper-bound value, incremental `AutoMigrate`,
-concurrent writes).
-
-M2/M3 mode acceptance record (2026-12-02, same deployment, `ModeVerified=true` in every mode): the
-eleven cases run under `TestOracle…`, `TestMySQL…` and `TestSQLServer…` — 33 more passes, 0 fail, 0 skip.
-The two later cases cover index DDL in every mode (`HasIndex`, `GetIndexes` with real column lists,
-`RenameIndex`, `DropIndex`) and the zone-less-time-column guard.
-`golangci-lint run --build-tags=integration ./...` reports 0 issues. `docs/compatibility.md` carries the
-accepted and rejected spelling probes; the M3 matrix runner (G54) and extension bridge (G56/G57) are the
-remaining M3 items.
-
-Post-M3 acceptance record (2026-12-15, `172.16.2.101`, KingbaseES V009R001C010, `server_version` 12.1,
-go-kingbase v0.2.0, TLS `sslmode=require`): 29 cases per mode, 115 passed, 0 failed, 1 skipped
-(`TestSQLServerArrays`, because SQL Server mode rejects the `[]` syntax). This run covers schema-qualified
-tables, prepared-statement cache reset and re-prepare, session reset, the extension bridge, arrays in
-the three supporting modes, error translation `23514`/`42703`, aborted-transaction commit handling,
-`DropTable` with a dependent foreign key, and the column-comment, unique, check and index-comment DDL
-added after the previous acceptance run.
-
-v0.3.0 upgrade record (2026-12-23, offline only): the module moves to go-kingbase v0.3.0 and declares
-Go 1.27.0, the driver's new baseline. v0.3.0 fixes COPY completion errors being masked by stream-state
-errors; its exported API is unchanged. Under Go 1.27.5, `go build`, `go vet`, `go test`, `go test -race`,
-the integration compile check, `gofmt -l` and `go mod tidy -diff` pass. The four-mode live
-re-validation on v0.3.0 is pending, so the 2026-12-15 v0.2.0 run above remains the latest live evidence.
+| 2026-12-01 | go-kingbase v0.1.1 | Live `pg` mode acceptance: KingbaseES V009R001C010, `ConnectionMetadata` reports `server_version="12.1"`, `mode=pg`, `ModeVerified=true`; all nine tests that existed then passed (`CRUD`, generated keys single and batch, upsert, pagination and locking, savepoints, error translation, type round-trips including a `uint64` upper-bound value, incremental `AutoMigrate`, concurrent writes) |
+| 2026-12-02 | go-kingbase v0.1.1 | Live `oracle`, `mysql` and `sqlserver` acceptance (`ModeVerified=true` in every mode): 33 passes, 0 fail, 0 skip, covering CRUD, generated keys, upsert, pagination and locking, savepoints, error translation, types, index DDL, AutoMigrate, associations, the migrator surface and the zone-less-time guard |
+| 2026-12-15 | go-kingbase v0.2.0 | Post-M3 acceptance on the TLS-enabled deployment (`172.16.2.101`, `server_version` 12.1, `sslmode=require`): 29 cases per mode, 115 passed, 0 failed, 1 skipped (`TestSQLServerArrays`, because SQL Server mode rejects the `[]` syntax). Covers schema-qualified tables, prepared-statement cache reset and re-prepare, session reset, the extension bridge, arrays in the three supporting modes, error translation `23514`/`42703`, aborted-transaction commit handling, `DropTable` with a dependent foreign key, and the column-comment, unique, check and index-comment DDL |
+| 2026-12-23 | go-kingbase v0.3.0 | Offline only on Go 1.27.5: `go build`, `go vet`, `go test`, `go test -race`, the integration compile check, `gofmt -l` and `go mod tidy -diff` pass. v0.3.0 fixes COPY completion errors being masked by stream-state errors; its exported API is unchanged. Live re-validation pending |
+| 2026-12-31 | go-kingbase v0.4.0 | Offline on Go 1.27.5: `go build`, `go vet`, `go test`, `go test -race`, the integration compile check, `gofmt -l`, `go mod tidy -diff`, `go mod verify` and `golangci-lint --build-tags=integration` pass. v0.4.0 adds vendor-compatible PG-mode `:n`/`$name` binds and live TLS acceptance; its exported API is unchanged. Live re-validation pending |
 
 ---
 
@@ -635,7 +613,7 @@ re-validation on v0.3.0 is pending, so the 2026-12-15 v0.2.0 run above remains t
 | # | Risk/question | Mitigation |
 | --- | --- | --- |
 | R1 | Compatibility modes may reject PG-native syntax (`LIMIT`, `ON CONFLICT`, `RETURNING`) | Verified live: all four modes accept them, so the dialect emits the native forms and a mode without a profile fails closed. Re-run the matrix after a driver or server upgrade |
-| R2 | The driver is pre-1.0 (`v0.3.0`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
+| R2 | The driver is pre-1.0 (`v0.4.0`); its API may change | Pin the version, depend only on `Config`/`Connector`/`ConnectionMetadata`/`Error`, and re-run the matrix on every upgrade |
 | R3 | `ModeVerified=false` (declared, no server evidence) could hide a mismatch | The driver already fails known conflicts; record and surface the flag, and document that unverified modes are best-effort |
 | R4 | Oracle-mode identifier case conventions differ from `"lowercase"` quoting | Always quote; never uppercase; document the deviation and its migration implication |
 | R5 | A `uint64` cannot be both exact and association-friendly | One integral spelling per width keeps keys and foreign keys identical, so `uint64` stops at 2^63-1 and the server rejects a larger value instead of truncating it. Exact decimals stay available through `type:decimal(p,0)`; the boundary and the rejection are tested live |

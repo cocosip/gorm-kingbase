@@ -17,9 +17,10 @@
 // Open and New perform no networking; configuration errors are returned from
 // Initialize so gorm.Open reports them in the usual way.
 //
-// The design and the development plan are the source of truth for behaviour and
-// support claims:
+// The design, compatibility matrix and release history are the source of truth
+// for behaviour and support claims:
 //
 //	docs/design.md
-//	docs/development.md
+//	docs/compatibility.md
+//	docs/changelog.md
 package kingbase

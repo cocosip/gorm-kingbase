@@ -32,10 +32,12 @@ mode rejects the `[]` syntax), `DropTable` with a dependent foreign key (`CASCAD
 column-comment, unique-constraint, check-constraint and partial-index forms. The accepted and rejected SQL forms, and the cause of every known limitation, are
 recorded in [docs/compatibility.md](docs/compatibility.md).
 
-**Release baseline (v0.3.0):** the module pins go-kingbase **v0.3.0** and requires **Go 1.27.0**.
+**Release baseline (v0.4.0):** the module pins go-kingbase **v0.4.0** and requires **Go 1.27.0**.
 The live acceptance record above is the 2026-12-15 run on go-kingbase v0.2.0; the four-mode
-re-validation on v0.3.0 is pending. The driver change is a COPY completion-error fix plus the Go
-baseline, with no exported API change.
+re-validation on v0.4.0 is pending. Since v0.3.0 the driver no longer masks COPY completion errors and
+raises its Go baseline to 1.27.0; v0.4.0 adds vendor-compatible `:n`/`$name` binds in PG mode and live
+TLS acceptance, with no exported API change. The dialect emits only `?` placeholders, so generated SQL
+is unchanged. Release history is in [docs/changelog.md](docs/changelog.md).
 
 ## Quick start
 
@@ -157,8 +159,8 @@ bridge against a live server (`Test*ExtensionBridge`); and
 | Document | Content |
 | --- | --- |
 | [docs/design.md](docs/design.md) | Driver constraints, mode profiles, structure, initialization, SQL generation, types, testing, CI/CD, risks |
-| [docs/development.md](docs/development.md) | Task list, acceptance criteria, progress, feature × mode matrix, verification commands |
 | [docs/compatibility.md](docs/compatibility.md) | Feature × mode × version matrix, accepted and rejected SQL forms, known limitations |
+| [docs/changelog.md](docs/changelog.md) | Release history and per-release notes |
 
 ## Development
 
@@ -168,16 +170,18 @@ Requires Go 1.27.0 or newer.
 go build ./...
 go vet ./...
 go test ./... -count=1
+go test -race ./... -count=1
 go test . -coverprofile=coverage.out && go tool cover -func=coverage.out | tail -1
 go test -tags=integration ./... -run '^$'   # compile the integration suite; needs no database
 gofmt -l .
 go mod tidy -diff
+go mod verify
 golangci-lint run --build-tags=integration ./...
 ```
 
 Live acceptance runs are explicit and local; each mode takes its own DSN
 (`KINGBASE_PG_DSN`, `KINGBASE_ORACLE_DSN`, `KINGBASE_MYSQL_DSN`, `KINGBASE_SQLSERVER_DSN`). See
-[docs/development.md](docs/development.md) §7.
+[docs/compatibility.md](docs/compatibility.md) for the re-validation commands and evidence record.
 
 ## License
 

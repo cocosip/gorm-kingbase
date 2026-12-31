@@ -3,7 +3,7 @@ module github.com/cocosip/gorm-kingbase
 go 1.27.0
 
 require (
-	github.com/cocosip/go-kingbase v0.3.0
+	github.com/cocosip/go-kingbase v0.4.0
 	gorm.io/gorm v1.31.2
 )
 

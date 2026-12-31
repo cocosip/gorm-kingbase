@@ -18,9 +18,10 @@ const (
 	sqlStateUndefinedColumn     = "42703"
 )
 
-// Translate implements gorm.ErrorTranslator. Unmatched and non-driver errors are
-// returned unchanged; an uncertain execution is never rewritten into a
-// retry-friendly error.
+// Translate implements gorm.ErrorTranslator. It maps unique, foreign-key, check
+// and undefined-column SQLSTATEs to the matching GORM sentinels. Unmatched and
+// non-driver errors are returned unchanged; an uncertain execution is never
+// rewritten into a retry-friendly error.
 func (d *Dialector) Translate(err error) error {
 	if err == nil {
 		return nil
